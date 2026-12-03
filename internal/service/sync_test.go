@@ -207,7 +207,7 @@ func subscribeTestChannel(t *testing.T, svc *SyncService, channel string) *gored
 	t.Helper()
 
 	ctx := context.Background()
-	sub := svc.redis.Subscribe(ctx, channel)
+	sub := svc.store.client.Subscribe(ctx, channel)
 	if _, err := sub.Receive(ctx); err != nil {
 		t.Fatalf("Pub/Sub 구독 실패 (%s): %v", channel, err)
 	}
@@ -325,12 +325,12 @@ func TestHandlerContactStateChange(t *testing.T) {
 				t.Errorf("ContactStatus는 DeviceState 이벤트를 발행하지 않아야 합니다: %s", msg.Payload)
 			}
 
-			svc.bufferMu.Lock()
-			timerSet := svc.contactSyncTimer != nil
-			svc.bufferMu.Unlock()
+			svc.contacts.reqMu.Lock()
+			timerSet := svc.contacts.syncTimer != nil
+			svc.contacts.reqMu.Unlock()
 
 			if !timerSet {
-				t.Error("prevUA가 비어 있는 신규 Reachable 단말은 contactSyncTimer가 설정되어야 합니다")
+				t.Error("prevUA가 비어 있는 신규 Reachable 단말은 contacts.syncTimer가 설정되어야 합니다")
 			}
 		})
 	}
@@ -616,7 +616,7 @@ func TestUnknownHangupAndFilteredChannels(t *testing.T) {
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 
-	svc.updateKnownEndpoints(map[string]EndpointData{
+	svc.tracker.updateKnownEndpoints(map[string]EndpointData{
 		"1001": {DeviceState: DeviceStateIdle, ReachableState: ReachableStateAvailable},
 	}, true)
 
@@ -720,10 +720,10 @@ func TestNewConnectedLineAndRename(t *testing.T) {
 		t.Errorf("Rename<ZOMBIE> 직후 state = %q, want %q", got, DeviceStateUse)
 	}
 
-	svc.stateMu.Lock()
-	_, inView := svc.views["1001"].chans["colp-1"]
-	_, inIdx := svc.chanIndex["colp-1"]
-	svc.stateMu.Unlock()
+	svc.tracker.mu.Lock()
+	_, inView := svc.tracker.views["1001"].chans["colp-1"]
+	_, inIdx := svc.tracker.chanIndex["colp-1"]
+	svc.tracker.mu.Unlock()
 
 	if inView || inIdx {
 		t.Errorf("Rename<ZOMBIE> 후 채널이 정리되어야 합니다 (inView=%v, inIdx=%v)", inView, inIdx)
@@ -775,11 +775,11 @@ func TestNewChannelAndRenameTransfer(t *testing.T) {
 		t.Errorf("1002 connected_line_num = %q, want %q", got, "8888")
 	}
 
-	svc.stateMu.Lock()
-	owner := svc.chanIndex["newch-1"]
-	_, oldExists := svc.views["1001"].chans["newch-1"]
-	_, newExists := svc.views["1002"].chans["newch-1"]
-	svc.stateMu.Unlock()
+	svc.tracker.mu.Lock()
+	owner := svc.tracker.chanIndex["newch-1"]
+	_, oldExists := svc.tracker.views["1001"].chans["newch-1"]
+	_, newExists := svc.tracker.views["1002"].chans["newch-1"]
+	svc.tracker.mu.Unlock()
 
 	if owner != "1002" || oldExists || !newExists {
 		t.Errorf("Rename 후 채널 소유권 불일치 (owner=%q, oldExists=%v, newExists=%v)", owner, oldExists, newExists)
@@ -880,9 +880,9 @@ func TestRingUse_PrimaryHangupSwitchesToRingingAndHoldPriority(t *testing.T) {
 			"connected_line_num", "9999",
 			"connected_line_name", "Broadcasting-Zone1")
 
-		svc.stateMu.Lock()
-		svc.getOrCreateViewLocked("1001").devState = DeviceStateUse
-		svc.stateMu.Unlock()
+		svc.tracker.mu.Lock()
+		svc.tracker.getOrCreateViewLocked("1001").devState = DeviceStateUse
+		svc.tracker.mu.Unlock()
 
 		svc.handlerHoldChange(ctx, ami.Message{
 			"Channel":  "PJSIP/1001-00000094",
@@ -930,17 +930,15 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		_ = receiveDeviceEvent(t, devSub, 500*time.Millisecond)
 
 		// 주기 동기화 버퍼에 동일한 In use 도착
-		svc.stateMu.Lock()
-		svc.syncStartedAt = time.Now().Add(time.Second)
-		svc.stateMu.Unlock()
+		svc.tracker.markSyncStarted(time.Now().Add(time.Second))
 
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateUse,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -971,9 +969,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		svc.nowFunc = func() time.Time { return now }
 
 		// T0: full sync 시작
-		svc.stateMu.Lock()
-		svc.syncStartedAt = baseTime
-		svc.stateMu.Unlock()
+		svc.tracker.markSyncStarted(baseTime)
 
 		// T0+1s: 실시간 DSC(INUSE) 도착
 		now = baseTime.Add(time.Second)
@@ -990,13 +986,13 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 		// T0+2s: 오래된 EndpointList(Not in use) flush 실행
 		now = baseTime.Add(2 * time.Second)
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -1017,13 +1013,13 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 			"connected_line_name", "Broadcasting-Zone1")
 
 		// Use -> Hold 전이 시 메타 보존
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateHold,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -1040,13 +1036,13 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		}
 
 		// Hold -> Idle 전이 시 메타 초기화
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -1071,9 +1067,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		now := baseTime
 		svc.nowFunc = func() time.Time { return now }
 
-		svc.stateMu.Lock()
-		svc.syncStartedAt = baseTime
-		svc.stateMu.Unlock()
+		svc.tracker.markSyncStarted(baseTime)
 
 		// T0+1s: 실시간 ContactStatus(Unreachable) 도착
 		now = baseTime.Add(time.Second)
@@ -1085,13 +1079,13 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 		// T0+2s: 오래된 EndpointList(Reachable) flush 실행
 		now = baseTime.Add(2 * time.Second)
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -1121,13 +1115,13 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 			"ConnectedLineNum": "2002",
 		})
 
-		svc.bufferMu.Lock()
-		svc.endpointBuffer["1001"] = EndpointData{
+		svc.endpoints.mu.Lock()
+		svc.endpoints.items["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.bufferMu.Unlock()
+		svc.endpoints.mu.Unlock()
 
 		svc.flushEndpointBuffer(ctx, true)
 
@@ -1135,12 +1129,12 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 			t.Error("삭제된 단말 1002의 Redis 키가 남아 있습니다")
 		}
 
-		svc.stateMu.Lock()
-		_, v1002 := svc.views["1002"]
-		_, v1003 := svc.views["1003"]
-		_, c1002 := svc.chanIndex["del-1002"]
-		_, c1003 := svc.chanIndex["del-1003"]
-		svc.stateMu.Unlock()
+		svc.tracker.mu.Lock()
+		_, v1002 := svc.tracker.views["1002"]
+		_, v1003 := svc.tracker.views["1003"]
+		_, c1002 := svc.tracker.chanIndex["del-1002"]
+		_, c1003 := svc.tracker.chanIndex["del-1003"]
+		svc.tracker.mu.Unlock()
 
 		if v1002 || v1003 || c1002 || c1003 {
 			t.Errorf("삭제된 단말의 메모리가 정리되지 않았습니다 (v1002=%v, v1003=%v, c1002=%v, c1003=%v)",
@@ -1178,11 +1172,11 @@ func TestStaleChannelGC(t *testing.T) {
 		"State":  "NOT_INUSE",
 	})
 
-	svc.stateMu.Lock()
-	view := svc.views["1001"]
+	svc.tracker.mu.Lock()
+	view := svc.tracker.views["1001"]
 	_, ghostExists := view.chans["ghost-1"]
 	_, freshExists := view.chans["fresh-1"]
-	svc.stateMu.Unlock()
+	svc.tracker.mu.Unlock()
 
 	if ghostExists {
 		t.Error("2초 이상 오래된 ghost 채널은 정리되어야 합니다")
@@ -1227,13 +1221,13 @@ func TestConcurrentFlushAndEventHandlers(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 30; i++ {
-			svc.bufferMu.Lock()
-			svc.endpointBuffer["1001"] = EndpointData{
+			svc.endpoints.mu.Lock()
+			svc.endpoints.items["1001"] = EndpointData{
 				DeviceState:    DeviceStateIdle,
 				ReachableState: ReachableStateAvailable,
 				IPAddress:      "192.168.1.10",
 			}
-			svc.bufferMu.Unlock()
+			svc.endpoints.mu.Unlock()
 			svc.flushEndpointBuffer(ctx, true)
 		}
 	}()
@@ -1279,17 +1273,17 @@ func TestHandlerContactStateChange_TriggersSyncEvenWithPrevUA(t *testing.T) {
 				"URI":           "sip:1001@192.168.1.50:5060",
 			})
 
-			svc.bufferMu.Lock()
-			timerSet := svc.contactSyncTimer != nil
-			_, queued := svc.pendingContactEndpoints["1001"]
-			svc.bufferMu.Unlock()
+			svc.contacts.reqMu.Lock()
+			timerSet := svc.contacts.syncTimer != nil
+			_, queued := svc.contacts.pendingEndpoints["1001"]
+			svc.contacts.reqMu.Unlock()
 
 			if !timerSet {
-				t.Errorf("status=%s: contactSyncTimer가 설정되어야 합니다", status)
+				t.Errorf("status=%s: contacts.syncTimer가 설정되어야 합니다", status)
 			}
 
 			if !queued {
-				t.Errorf("status=%s: pendingContactEndpoints에 1001이 등록되어야 합니다", status)
+				t.Errorf("status=%s: contacts.pendingEndpoints에 1001이 등록되어야 합니다", status)
 			}
 		})
 	}
@@ -1308,10 +1302,10 @@ func TestHandlerContactStateChange_TriggersSyncEvenWithPrevUA(t *testing.T) {
 				"URI":           "sip:1001@192.168.1.50:5060",
 			})
 
-			svc.bufferMu.Lock()
-			timerSet := svc.contactSyncTimer != nil
-			pendingLen := len(svc.pendingContactEndpoints)
-			svc.bufferMu.Unlock()
+			svc.contacts.reqMu.Lock()
+			timerSet := svc.contacts.syncTimer != nil
+			pendingLen := len(svc.contacts.pendingEndpoints)
+			svc.contacts.reqMu.Unlock()
 
 			if timerSet || pendingLen != 0 {
 				t.Errorf("status=%s: 비가용 상태에서는 ContactSync가 예약되지 않아야 합니다 (timer=%v, pending=%d)", status, timerSet, pendingLen)
@@ -1655,24 +1649,24 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 		}
 	})
 
-	t.Run("ListItems가 0이면 즉시 완료 처리되고 contactsRequested 해제", func(t *testing.T) {
+	t.Run("ListItems가 0이면 즉시 완료 처리되고 contacts.requested 해제", func(t *testing.T) {
 		svc, _ := newTestSyncServiceWithMiniRedis(t)
 		ctx := context.Background()
 
-		svc.bufferMu.Lock()
-		svc.contactsRequested = true
-		svc.bufferMu.Unlock()
+		svc.contacts.reqMu.Lock()
+		svc.contacts.requested = true
+		svc.contacts.reqMu.Unlock()
 
 		svc.handlerContactListComplete(ctx, ami.Message{
 			"ListItems": "0",
 		})
 
-		svc.bufferMu.Lock()
-		requested := svc.contactsRequested
-		svc.bufferMu.Unlock()
+		svc.contacts.reqMu.Lock()
+		requested := svc.contacts.requested
+		svc.contacts.reqMu.Unlock()
 
 		if requested {
-			t.Error("ListItems=0 처리 후 contactsRequested는 false로 해제되어야 합니다")
+			t.Error("ListItems=0 처리 후 contacts.requested는 false로 해제되어야 합니다")
 		}
 	})
 }
@@ -1685,23 +1679,70 @@ func TestFlushPendingContactSync_CoalesceAndCancel(t *testing.T) {
 	svc.triggerDebouncedContactSync(ctx, "1001")
 	svc.triggerDebouncedContactSync(ctx, "1002")
 
-	svc.bufferMu.Lock()
-	pendingCount := len(svc.pendingContactEndpoints)
-	svc.bufferMu.Unlock()
+	svc.contacts.reqMu.Lock()
+	pendingCount := len(svc.contacts.pendingEndpoints)
+	svc.contacts.reqMu.Unlock()
 
 	if pendingCount != 2 {
-		t.Fatalf("중복 제거된 pendingContactEndpoints 수 = %d, want 2", pendingCount)
+		t.Fatalf("중복 제거된 contacts.pendingEndpoints 수 = %d, want 2", pendingCount)
 	}
 
 	cancel()
 	svc.flushPendingContactSync(ctx)
 
-	svc.bufferMu.Lock()
-	afterPending := len(svc.pendingContactEndpoints)
-	afterTimer := svc.contactSyncTimer
-	svc.bufferMu.Unlock()
+	svc.contacts.reqMu.Lock()
+	afterPending := len(svc.contacts.pendingEndpoints)
+	afterTimer := svc.contacts.syncTimer
+	svc.contacts.reqMu.Unlock()
 
 	if afterPending != 0 || afterTimer != nil {
 		t.Errorf("flushPendingContactSync 후 대기 큐와 타이머가 초기화되어야 합니다 (pending=%d, timer=%v)", afterPending, afterTimer)
+	}
+}
+
+func TestContactSyncer_StaleGenerationDoesNotResetNewRequest(t *testing.T) {
+	svc, _ := newTestSyncServiceWithMiniRedis(t)
+	ctx := context.Background()
+
+	// 세대 1 시작 및 완료
+	gen1, ok := svc.contacts.tryBeginRequest()
+	if !ok || gen1 == 0 {
+		t.Fatalf("1차 요청 시작 실패: gen=%d, ok=%v", gen1, ok)
+	}
+
+	svc.contacts.resetBufferWithTimeout(gen1, func() {})
+	svc.flushContactBuffer(ctx, gen1)
+
+	// 세대 2 시작
+	gen2, ok := svc.contacts.tryBeginRequest()
+	if !ok || gen2 <= gen1 {
+		t.Fatalf("2차 요청 시작 실패: gen1=%d, gen2=%d, ok=%v", gen1, gen2, ok)
+	}
+
+	svc.contacts.resetBufferWithTimeout(gen2, func() {})
+
+	// 지연된 세대 1의 타임아웃 플러시 및 finishRequest가 세대 2를 방해하지 않아야 함
+	svc.flushContactBuffer(ctx, gen1)
+	if resync := svc.contacts.finishRequest(gen1); resync {
+		t.Error("오래된 세대의 finishRequest는 false를 반환해야 합니다")
+	}
+
+	svc.contacts.reqMu.Lock()
+	stillRequested := svc.contacts.requested
+	svc.contacts.reqMu.Unlock()
+
+	if !stillRequested {
+		t.Error("오래된 세대의 정리 호출이 진행 중인 2차 요청의 requested 플래그를 해제했습니다")
+	}
+
+	// 세대 2 정상 종료
+	svc.flushContactBuffer(ctx, gen2)
+
+	svc.contacts.reqMu.Lock()
+	afterGen2 := svc.contacts.requested
+	svc.contacts.reqMu.Unlock()
+
+	if afterGen2 {
+		t.Error("2차 요청 플러시 후 requested가 해제되어야 합니다")
 	}
 }
