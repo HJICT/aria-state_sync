@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +49,13 @@ const (
 	chanStateBusy    = 7 // Busy
 )
 
+const staleChannelGracePeriod = 2 * time.Second
+
+var (
+	sipIPv4Regex      = regexp.MustCompile(`sip:(?:[^@]+@)?((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))`)
+	pjsipChannelRegex = regexp.MustCompile(`^PJSIP/(.+)-[0-9a-fA-F]{8}$`)
+)
+
 // StateChangeEvent 는 Redis Pub/Sub을 통해 전송되는 상태 변경 이벤트 데이터 구조입니다.
 type DeviceStateChangeEvent struct {
 	EventType         string `json:"event_type"`
@@ -90,35 +96,90 @@ end
 return 0
 `)
 
-// syncDeviceStateOnContactScript 는 ContactStatus 수신 시 조건부로 DeviceState를 갱신하는 Lua 스크립트입니다.
-// - 목표 상태가 Idle인 경우: 키/필드가 없거나 현재 상태가 Unavailable/Unknown일 때만 Idle로 복구합니다.
-// - 목표 상태가 Unavailable인 경우: 현재 상태가 Unavailable이 아닐 때만 Unavailable로 전환합니다.
+// syncDeviceStateIfChangedScript 는 Redis의 현재 DeviceState Hash 값과 비교하여 변경된 경우에만 저장합니다.
+// ARGV[5] == '1'(전체 동기화 시 활성 통화인데 로컬 채널 메타가 없는 경우)이면 기존 Redis의 활성 통화 메타정보를 보존합니다.
+// 반환값: {changed(0|1), finalClass, finalNum, finalName}
+var syncDeviceStateIfChangedScript = goredis.NewScript(`
+local curState = redis.call('HGET', KEYS[1], 'state')
+local curClass = redis.call('HGET', KEYS[1], 'call_class')
+local curNum   = redis.call('HGET', KEYS[1], 'connected_line_num')
+local curName  = redis.call('HGET', KEYS[1], 'connected_line_name')
+
+local nextState    = ARGV[1]
+local nextClass    = ARGV[2]
+local nextNum      = ARGV[3]
+local nextName     = ARGV[4]
+local preserveMeta = ARGV[5]
+
+if preserveMeta == '1' and curState and curState ~= '' and curState ~= 'Idle' and curState ~= 'Unavailable' and curState ~= 'Unknown' then
+    if curClass and curClass ~= '' then
+        nextClass = curClass
+    end
+    if curNum then
+        nextNum = curNum
+    end
+    if curName then
+        nextName = curName
+    end
+end
+
+if curState == nextState and curClass == nextClass and curNum == nextNum and curName == nextName then
+    return {0, nextClass, nextNum, nextName}
+end
+
+redis.call('HSET', KEYS[1],
+    'state', nextState,
+    'call_class', nextClass,
+    'connected_line_num', nextNum,
+    'connected_line_name', nextName)
+return {1, nextClass, nextNum, nextName}
+`)
+
+// syncReachableStateIfChangedScript 는 Redis의 현재 Reachability Hash 값과 비교하여 변경된 경우에만 저장합니다.
 // 실제로 상태가 변경된 경우 1, 변경되지 않은 경우 0을 반환합니다.
-var syncDeviceStateOnContactScript = goredis.NewScript(`
-local cur = redis.call('HGET', KEYS[1], 'state')
-if ARGV[1] == 'Idle' then
-    if (not cur) or cur == '' or cur == 'Unavailable' or cur == 'Unknown' then
-        redis.call('HSET', KEYS[1],
-            'state', 'Idle',
-            'call_class', 'Normal',
-            'connected_line_num', '',
-            'connected_line_name', '')
-        return 1
-    end
-    return 0
-elseif ARGV[1] == 'Unavailable' then
-    if cur ~= 'Unavailable' then
-        redis.call('HSET', KEYS[1],
-            'state', 'Unavailable',
-            'call_class', 'Normal',
-            'connected_line_num', '',
-            'connected_line_name', '')
-        return 1
-    end
+var syncReachableStateIfChangedScript = goredis.NewScript(`
+local curState = redis.call('HGET', KEYS[1], 'state')
+local curIP    = redis.call('HGET', KEYS[1], 'ip_address')
+local curUA    = redis.call('HGET', KEYS[1], 'user_agent')
+
+if curState == ARGV[1] and curIP == ARGV[2] and curUA == ARGV[3] then
     return 0
 end
-return 0
+
+redis.call('HSET', KEYS[1],
+    'state', ARGV[1],
+    'ip_address', ARGV[2],
+    'user_agent', ARGV[3])
+return 1
 `)
+
+// chanMeta 는 내선별 활성 채널의 상대방/보류 메타정보를 보관합니다.
+type chanMeta struct {
+	exten     string
+	uniqueid  string
+	cidNum    string
+	cidName   string
+	chanState int
+	onHold    bool
+	updated   time.Time
+}
+
+// extenView 는 내선 단말의 최신 Asterisk 집계 상태와 활성 채널 메타 집합을 관리합니다.
+type extenView struct {
+	devState      DeviceState
+	lastDSCAt     time.Time
+	lastContactAt time.Time
+	chans         map[string]*chanMeta
+}
+
+// deviceStateSnapshot 은 Redis 저장 및 Pub/Sub 발행에 사용되는 단말 상태 스냅샷입니다.
+type deviceStateSnapshot struct {
+	state             DeviceState
+	callClass         string
+	connectedLineNum  string
+	connectedLineName string
+	preserveMeta      bool
+}
 
 // EndpointData 는 Redis 업데이트 전 버퍼링을 위한 데이터 구조입니다.
 type EndpointData struct {
@@ -145,6 +206,14 @@ type SyncService struct {
 	contactBuffer      map[string]ContactItem
 	contactBufferTimer *time.Timer
 	contactExpected    int
+
+	stateMu        sync.Mutex
+	redisWriteMu   sync.Mutex
+	views          map[string]*extenView
+	chanIndex      map[string]string
+	knownEndpoints map[string]struct{}
+	syncStartedAt  time.Time
+	nowFunc        func() time.Time
 }
 
 // NewSyncService 새로운 SyncService 인스턴스를 생성합니다.
@@ -152,12 +221,17 @@ func NewSyncService(ami *ami.AmiClient, redis *redis.RedisClient, syncInterval t
 	if syncInterval <= 0 {
 		syncInterval = time.Hour
 	}
+
 	return &SyncService{
 		ami:            ami,
 		redis:          redis,
 		syncInterval:   syncInterval,
 		endpointBuffer: make(map[string]EndpointData),
 		contactBuffer:  make(map[string]ContactItem),
+		views:          make(map[string]*extenView),
+		chanIndex:      make(map[string]string),
+		knownEndpoints: make(map[string]struct{}),
+		nowFunc:        time.Now,
 	}
 }
 
@@ -190,12 +264,40 @@ func (s *SyncService) Start(ctx context.Context) {
 		s.handlerContactStateChange(ctx, msg)
 	})
 
-	// Newstate 이벤트 처리 (통화 상태 변경 감지)
+	// DeviceStateChange 이벤트 처리 (Asterisk 집계 단말 상태 변경 감지)
+	s.ami.SubscribeEvent("DeviceStateChange", func(msg ami.Message) {
+		s.handlerDeviceStateChange(ctx, msg)
+	})
+
+	// Newchannel 이벤트 처리 (채널 생성 시 메타정보 초기화)
+	s.ami.SubscribeEvent("Newchannel", func(msg ami.Message) {
+		s.handlerNewChannel(ctx, msg)
+	})
+
+	// Newstate 이벤트 처리 (채널 통화 상태 및 상대방 정보 갱신)
 	s.ami.SubscribeEvent("Newstate", func(msg ami.Message) {
 		s.handlerNewStateChange(ctx, msg)
 	})
 
-	// Hangup 이벤트 처리 (통화 종료 감지)
+	// NewConnectedLine 이벤트 처리 (통화 중 전환/COLP 상대방 정보 갱신)
+	s.ami.SubscribeEvent("NewConnectedLine", func(msg ami.Message) {
+		s.handlerNewConnectedLine(ctx, msg)
+	})
+
+	// Hold / Unhold 이벤트 처리 (채널 보류 상태 갱신)
+	s.ami.SubscribeEvent("Hold", func(msg ami.Message) {
+		s.handlerHoldChange(ctx, msg, true)
+	})
+	s.ami.SubscribeEvent("Unhold", func(msg ami.Message) {
+		s.handlerHoldChange(ctx, msg, false)
+	})
+
+	// Rename 이벤트 처리 (Masquerade/Pickup 시 채널 내선 재매핑 및 Zombie 정리)
+	s.ami.SubscribeEvent("Rename", func(msg ami.Message) {
+		s.handlerRename(ctx, msg)
+	})
+
+	// Hangup 이벤트 처리 (종료 채널 메타 제거)
 	s.ami.SubscribeEvent("Hangup", func(msg ami.Message) {
 		s.handlerHangup(ctx, msg)
 	})
@@ -250,6 +352,10 @@ func (s *SyncService) triggerFullSync(ctx context.Context) {
 		s.bufferTimer = nil
 	}
 	s.bufferMu.Unlock()
+
+	s.stateMu.Lock()
+	s.syncStartedAt = s.now()
+	s.stateMu.Unlock()
 
 	zap.S().Info("[SyncService] 전체 동기화 요청(PJSIPShowEndpoints)을 전송합니다.")
 	resp, err := s.ami.ActionContext(ctx, ami.Message{
@@ -366,15 +472,28 @@ func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
 		return
 	}
 
-	// 1. Asterisk에서 삭제된 단말 제거 (SCAN 기반 안전한 키 정리)
+	// 1. 알려진 엔드포인트 목록 갱신 및 Asterisk에서 삭제된 단말 제거
+	s.updateKnownEndpoints(buffer, complete)
+
 	if complete {
 		s.cleanupDeletedEndpoints(ctx, buffer)
+		s.pruneDeletedViews(buffer)
 	} else {
 		zap.S().Warn("[SyncService] 불완전한 단말 목록이므로 삭제된 단말 정리를 건너뜁니다.")
 	}
 
 	// 2. EndpointList에서 조회된 단말 기준으로 Redis 일괄 업데이트 (Pipeline 배치 처리)
 	zap.S().Infof("[SyncService] Redis에 단말 %d개를 업데이트합니다. (Pipeline)", len(buffer))
+
+	if err := syncDeviceStateIfChangedScript.Load(ctx, s.redis).Err(); err != nil {
+		zap.S().Errorf("[Redis] DeviceState 비교-설정 스크립트 로드 실패: %v", err)
+		return
+	}
+
+	if err := syncReachableStateIfChangedScript.Load(ctx, s.redis).Err(); err != nil {
+		zap.S().Errorf("[Redis] ReachableState 비교-설정 스크립트 로드 실패: %v", err)
+		return
+	}
 
 	devices := make([]string, 0, len(buffer))
 	for d := range buffer {
@@ -407,8 +526,22 @@ func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
 		}
 	}
 
-	// 2-2. DeviceState 및 Reachability 상태를 Pipeline으로 일괄 저장 및 이벤트 발행
-	nowKST := time.Now().Local().Format(time.RFC3339)
+	// 2-2. DeviceState 및 Reachability 상태를 비교-설정(Lua)으로 저장하고, 변경된 항목만 이벤트 발행
+	nowKST := s.now().Local().Format(time.RFC3339)
+
+	type pendingDevSync struct {
+		exten string
+		snap  deviceStateSnapshot
+		cmd   *goredis.Cmd
+	}
+
+	type pendingReachSync struct {
+		exten string
+		state ReachableState
+		ip    string
+		ua    string
+		cmd   *goredis.Cmd
+	}
 
 	for i := 0; i < len(devices); i += batchSize {
 		end := i + batchSize
@@ -417,7 +550,12 @@ func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
 		}
 		chunk := devices[i:end]
 
+		s.redisWriteMu.Lock()
+
 		pipe := s.redis.Pipeline()
+		devPending := make([]pendingDevSync, 0, len(chunk))
+		reachPending := make([]pendingReachSync, 0, len(chunk))
+
 		for _, dev := range chunk {
 			data := buffer[dev]
 			ua := data.UserAgent
@@ -425,53 +563,108 @@ func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
 				ua = existingUAs[dev]
 			}
 
-			callClass := "Normal"
+			if snap, ok := s.applyFullSyncDeviceState(dev, data.DeviceState); ok {
+				devKey := fmt.Sprintf("asterisk:exten:%s:device_state", dev)
+				preserveFlag := "0"
+				if snap.preserveMeta {
+					preserveFlag = "1"
+				}
 
-			// DeviceState HSet
-			devKey := fmt.Sprintf("asterisk:exten:%s:device_state", dev)
-			pipe.HSet(ctx, devKey,
-				"state", string(data.DeviceState),
-				"call_class", callClass,
-				"connected_line_num", "",
-				"connected_line_name", "")
-
-			// DeviceState Pub/Sub
-			devEvent := DeviceStateChangeEvent{
-				EventType:         "DeviceState",
-				CallClass:         callClass,
-				Exten:             dev,
-				State:             string(data.DeviceState),
-				ConnectedLineNum:  "",
-				ConnectedLineName: "",
-				Timestamp:         nowKST,
-			}
-			if devPayload, err := json.Marshal(devEvent); err == nil {
-				pipe.Publish(ctx, "asterisk:device_state", devPayload)
+				cmd := syncDeviceStateIfChangedScript.EvalSha(ctx, pipe, []string{devKey},
+					string(snap.state),
+					snap.callClass,
+					snap.connectedLineNum,
+					snap.connectedLineName,
+					preserveFlag)
+				devPending = append(devPending, pendingDevSync{
+					exten: dev,
+					snap:  snap,
+					cmd:   cmd,
+				})
 			}
 
-			// Reachability HSet
-			reachKey := fmt.Sprintf("asterisk:exten:%s:reachability", dev)
-			pipe.HSet(ctx, reachKey,
-				"state", string(data.ReachableState),
-				"ip_address", data.IPAddress,
-				"user_agent", ua)
-
-			// Reachability Pub/Sub
-			reachEvent := ReachableStateChangeEvent{
-				EventType: "ReachableState",
-				Exten:     dev,
-				State:     string(data.ReachableState),
-				IPAddress: data.IPAddress,
-				UserAgent: ua,
-				Timestamp: nowKST,
-			}
-			if reachPayload, err := json.Marshal(reachEvent); err == nil {
-				pipe.Publish(ctx, "asterisk:reachable_state", reachPayload)
+			if s.shouldSyncFullSyncReachability(dev) {
+				reachKey := fmt.Sprintf("asterisk:exten:%s:reachability", dev)
+				reachCmd := syncReachableStateIfChangedScript.EvalSha(ctx, pipe, []string{reachKey},
+					string(data.ReachableState),
+					data.IPAddress,
+					ua)
+				reachPending = append(reachPending, pendingReachSync{
+					exten: dev,
+					state: data.ReachableState,
+					ip:    data.IPAddress,
+					ua:    ua,
+					cmd:   reachCmd,
+				})
 			}
 		}
 
-		if _, err := pipe.Exec(ctx); err != nil {
-			zap.S().Errorf("[Redis] 단말 상태 Pipeline 업데이트 실패: %v", err)
+		_, execErr := pipe.Exec(ctx)
+		s.redisWriteMu.Unlock()
+
+		if execErr != nil {
+			zap.S().Errorf("[Redis] 단말 상태 Pipeline 업데이트 실패: %v", execErr)
+			continue
+		}
+
+		pubPipe := s.redis.Pipeline()
+		pubCount := 0
+
+		for _, item := range devPending {
+			changed, finalClass, finalNum, finalName, err := parseDeviceStateScriptResult(item.cmd)
+			if err != nil {
+				zap.S().Errorf("[Redis] DeviceState 스크립트 결과 파싱 실패 (Exten: %s): %v", item.exten, err)
+				continue
+			}
+
+			if !changed {
+				continue
+			}
+
+			devEvent := DeviceStateChangeEvent{
+				EventType:         "DeviceState",
+				CallClass:         finalClass,
+				Exten:             item.exten,
+				State:             string(item.snap.state),
+				ConnectedLineNum:  finalNum,
+				ConnectedLineName: finalName,
+				Timestamp:         nowKST,
+			}
+			if devPayload, err := json.Marshal(devEvent); err == nil {
+				pubPipe.Publish(ctx, "asterisk:device_state", devPayload)
+				pubCount++
+			}
+		}
+
+		for _, item := range reachPending {
+			changed, err := item.cmd.Int()
+			if err != nil {
+				zap.S().Errorf("[Redis] ReachableState 스크립트 결과 파싱 실패 (Exten: %s): %v", item.exten, err)
+				continue
+			}
+
+			if changed == 0 {
+				continue
+			}
+
+			reachEvent := ReachableStateChangeEvent{
+				EventType: "ReachableState",
+				Exten:     item.exten,
+				State:     string(item.state),
+				IPAddress: item.ip,
+				UserAgent: item.ua,
+				Timestamp: nowKST,
+			}
+			if reachPayload, err := json.Marshal(reachEvent); err == nil {
+				pubPipe.Publish(ctx, "asterisk:reachable_state", reachPayload)
+				pubCount++
+			}
+		}
+
+		if pubCount > 0 {
+			if _, err := pubPipe.Exec(ctx); err != nil {
+				zap.S().Errorf("[Redis] 단말 상태 변경 이벤트 Pipeline 발행 실패: %v", err)
+			}
 		}
 	}
 
@@ -530,8 +723,30 @@ func (s *SyncService) cleanupDeletedEndpoints(ctx context.Context, currentEndpoi
 	zap.S().Infof("[SyncService] Redis에서 삭제된 단말 %d개(키 %d개)를 제거했습니다.", len(deletedExtens), len(keysToDelete))
 }
 
+// pruneDeletedViews 전체 동기화 완료 시 현재 목록에 없는 단말의 메모리 뷰와 채널 인덱스를 정리합니다.
+func (s *SyncService) pruneDeletedViews(currentEndpoints map[string]EndpointData) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	for exten, view := range s.views {
+		if _, exists := currentEndpoints[exten]; exists {
+			continue
+		}
+
+		for uid := range view.chans {
+			delete(s.chanIndex, uid)
+		}
+
+		delete(s.views, exten)
+	}
+}
+
 // requestContacts Contact 및 UserAgent 조회를 위해 PJSIPShowContacts 액션을 전송합니다.
 func (s *SyncService) requestContacts(ctx context.Context) {
+	if s.ami == nil {
+		return
+	}
+
 	s.bufferMu.Lock()
 	if s.contactsRequested {
 		s.bufferMu.Unlock()
@@ -685,7 +900,8 @@ func (s *SyncService) flushContactBuffer(ctx context.Context) {
 	zap.S().Infof("[ContactList] Contact %d개의 UserAgent를 업데이트했습니다.", len(contacts))
 }
 
-// handlerContactStateChange 장치 상태 변화(ContactStatus)의 이벤트를 처리합니다.
+// handlerContactStateChange 장치 네트워크 상태 변화(ContactStatus) 이벤트를 처리합니다.
+// DeviceState는 Asterisk의 DeviceStateChange 이벤트가 단일 진실 원천이므로 여기서는 Reachability만 갱신합니다.
 func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Message) {
 	device := msg["EndpointName"]
 	state := msg["ContactStatus"]
@@ -695,6 +911,8 @@ func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Mes
 		zap.S().Warnf("[ContactState] 이벤트에 사용 가능한 데이터가 없습니다. (EndpointName=%q, ContactStatus=%q, URI=%q)", device, state, uri)
 		return
 	}
+
+	s.recordContactUpdate(device, s.now())
 
 	// URI에서 IP주소 조회
 	ipv4 := extractSipIPv4(uri)
@@ -711,57 +929,10 @@ func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Mes
 	// Reachability 상태 저장 및 이벤트 발행
 	s.updateReachableState(ctx, device, reachableState, ipv4, prevUA)
 
-	// DeviceState는 Unavailable 진입/복귀 시에만 조건부로 갱신 및 발행
-	if targetState, ok := contactTargetDeviceState(reachableState); ok {
-		s.syncDeviceStateOnContact(ctx, device, targetState)
-	}
-
 	// 단말이 Reachable 상태인데 기존 Redis에 UserAgent가 없는 경우 (신규 등록 단말) 조회를 트리거
 	if reachableState == ReachableStateAvailable && prevUA == "" {
 		s.triggerDebouncedContactSync(ctx)
 	}
-}
-
-// contactTargetDeviceState 는 ReachableState에 따라 조건부로 반영할 목표 DeviceState를 반환합니다.
-// Unknown 등 DeviceState를 변경하지 않아야 하는 상태는 ok=false를 반환합니다.
-func contactTargetDeviceState(reachState ReachableState) (DeviceState, bool) {
-	switch reachState {
-	case ReachableStateAvailable:
-		return DeviceStateIdle, true
-	case ReachableStateUnavailable:
-		return DeviceStateUnavailable, true
-	default:
-		return "", false
-	}
-}
-
-// syncDeviceStateOnContact ContactStatus 변화에 따라 DeviceState를 조건부로 갱신하고,
-// 실제로 상태가 변경된 경우에만 DeviceState 이벤트를 발행합니다.
-func (s *SyncService) syncDeviceStateOnContact(ctx context.Context, exten string, targetState DeviceState) {
-	devKey := fmt.Sprintf("asterisk:exten:%s:device_state", exten)
-
-	changed, err := syncDeviceStateOnContactScript.Run(ctx, s.redis, []string{devKey}, string(targetState)).Int()
-	if err != nil {
-		zap.S().Errorf("[Redis] ContactStatus 기반 DeviceState 조건부 갱신 실패 (Exten: %s, Target: %s): %v", exten, targetState, err)
-		return
-	}
-
-	if changed == 0 {
-		zap.S().Debugf("[ContactState] DeviceState 유지 (변경 조건 미충족): Exten=%s, Target=%s", exten, targetState)
-		return
-	}
-
-	event := DeviceStateChangeEvent{
-		EventType:         "DeviceState",
-		CallClass:         "Normal",
-		Exten:             exten,
-		State:             string(targetState),
-		ConnectedLineNum:  "",
-		ConnectedLineName: "",
-		Timestamp:         time.Now().Local().Format(time.RFC3339),
-	}
-
-	s.publishEvent(ctx, "asterisk:device_state", "DeviceState", event)
 }
 
 // triggerDebouncedContactSync 신규 등록 단말 발생 시 1초 Debounce 후 Contact 조회를 실행합니다.
@@ -782,20 +953,95 @@ func (s *SyncService) triggerDebouncedContactSync(ctx context.Context) {
 	})
 }
 
-// handlerNewStateChange 장치의 통화 상태 변경(Newstate) 이벤트를 처리합니다.
-func (s *SyncService) handlerNewStateChange(ctx context.Context, msg ami.Message) {
+// handlerDeviceStateChange Asterisk 집계 단말 상태(DeviceStateChange) 이벤트를 처리합니다.
+func (s *SyncService) handlerDeviceStateChange(ctx context.Context, msg ami.Message) {
+	exten := extractExtenFromDevice(msg["Device"])
+	stateStr := msg["State"]
 
-	exten := extractExtenFromChannel(msg["Channel"])
-	stateStr := msg["ChannelState"]
-	connectedLineNum := msg["ConnectedLineNum"]
-	connectedLineName := msg["ConnectedLineName"]
-
-	if exten == "" || strings.Contains(exten, "unknown") {
-		zap.S().Warnf("[NewState] 내선번호를 확인할 수 없어 무시: Channel=%q, ChannelState=%q", msg["Channel"], stateStr)
+	if exten == "" || stateStr == "" {
+		zap.S().Debugf("[DeviceStateChange] 처리 대상이 아닌 장치 이벤트 무시: Device=%q, State=%q", msg["Device"], stateStr)
 		return
 	}
-	if stateStr == "" {
-		zap.S().Warnf("[NewState] ChannelState 값이 비어 있어 무시: Exten=%s, Channel=%q", exten, msg["Channel"])
+
+	if !s.isAllowedEndpoint(exten) {
+		zap.S().Debugf("[DeviceStateChange] 미등록 단말 이벤트 무시: Device=%q, State=%q", msg["Device"], stateStr)
+		return
+	}
+
+	newState := parseDeviceState(stateStr)
+	now := s.now()
+
+	s.stateMu.Lock()
+	view := s.getOrCreateViewLocked(exten)
+	view.devState = newState
+	view.lastDSCAt = now
+
+	if newState == DeviceStateIdle || newState == DeviceStateUnavailable {
+		s.gcStaleChannelsLocked(view, now)
+	}
+
+	snap := view.snapshot(false)
+	s.stateMu.Unlock()
+
+	logger.Verbosef("[DeviceStateChange] 상세: Device=%s, State=%s -> %s, Connected=%s(%s)",
+		msg["Device"], stateStr, snap.state, snap.connectedLineNum, snap.connectedLineName)
+	zap.S().Infof("[DeviceStateChange] %s(%s) -> %s", exten, snap.state, snap.connectedLineNum)
+
+	s.syncDeviceStateIfChanged(ctx, exten, snap)
+}
+
+// handlerNewChannel 채널 생성(Newchannel) 시 채널 메타정보를 초기화합니다.
+func (s *SyncService) handlerNewChannel(ctx context.Context, msg ami.Message) {
+	exten := extractExtenFromChannel(msg["Channel"])
+	uid := msg["Uniqueid"]
+
+	if exten == "" || uid == "" || !s.isAllowedEndpoint(exten) {
+		return
+	}
+
+	stateInt, _ := strconv.Atoi(msg["ChannelState"])
+	cidNum := normalizeConnectedLine(msg["ConnectedLineNum"])
+	cidName := normalizeConnectedLine(msg["ConnectedLineName"])
+	now := s.now()
+
+	s.stateMu.Lock()
+	view := s.getOrCreateViewLocked(exten)
+	ch := s.upsertChannelLocked(view, exten, uid, now)
+	ch.chanState = stateInt
+	if cidNum != "" {
+		ch.cidNum = cidNum
+	}
+
+	if cidName != "" {
+		ch.cidName = cidName
+	}
+
+	shouldPublish := isActiveCallState(view.devState) && len(view.chans) > 0
+	var snap deviceStateSnapshot
+	if shouldPublish {
+		snap = view.snapshot(false)
+	}
+
+	s.stateMu.Unlock()
+
+	if shouldPublish {
+		s.syncDeviceStateIfChanged(ctx, exten, snap)
+	}
+}
+
+// handlerNewStateChange 채널 상태 변경(Newstate) 시 채널 메타정보를 갱신합니다.
+func (s *SyncService) handlerNewStateChange(ctx context.Context, msg ami.Message) {
+	exten := extractExtenFromChannel(msg["Channel"])
+	uid := msg["Uniqueid"]
+	stateStr := msg["ChannelState"]
+
+	if exten == "" || uid == "" {
+		zap.S().Debugf("[NewState] 처리 대상이 아닌 채널 무시: Channel=%q, Uniqueid=%q", msg["Channel"], uid)
+		return
+	}
+
+	if !s.isAllowedEndpoint(exten) {
+		zap.S().Debugf("[NewState] 미등록 단말 채널 무시: Exten=%s, Channel=%q", exten, msg["Channel"])
 		return
 	}
 
@@ -805,71 +1051,528 @@ func (s *SyncService) handlerNewStateChange(ctx context.Context, msg ami.Message
 		return
 	}
 
-	// 이벤트 필터링 (Ring, Ringing, Up, Busy 만 처리)
-	if !slices.Contains([]int{chanStateRing, chanStateRinging, chanStateUp, chanStateBusy}, stateInt) {
-		zap.S().Debugf("[NewState] 처리 대상이 아닌 채널 상태로 무시: %s (ChannelState=%d, Channel=%s)", exten, stateInt, msg["Channel"])
-		return
+	cidNum := normalizeConnectedLine(msg["ConnectedLineNum"])
+	cidName := normalizeConnectedLine(msg["ConnectedLineName"])
+	now := s.now()
+
+	s.stateMu.Lock()
+	view := s.getOrCreateViewLocked(exten)
+	ch := s.upsertChannelLocked(view, exten, uid, now)
+	ch.chanState = stateInt
+	if cidNum != "" {
+		ch.cidNum = cidNum
 	}
 
-	// 정수형 ChannelState를 표준 DeviceState로 변환
-	deviceState := parseChannelState(stateInt)
+	if cidName != "" {
+		ch.cidName = cidName
+	}
 
-	logger.Verbosef("[NewState] 상세: Channel=%s, ChannelState=%d, ConnectedLineName=%q", msg["Channel"], stateInt, connectedLineName)
-	zap.S().Infof("[NewState] %s(%s) -> %s", exten, deviceState, connectedLineNum)
-	s.updateDeviceState(ctx, exten, connectedLineNum, connectedLineName, deviceState)
+	shouldPublish := isActiveCallState(view.devState) && len(view.chans) > 0
+	var snap deviceStateSnapshot
+	if shouldPublish {
+		snap = view.snapshot(false)
+	}
+
+	s.stateMu.Unlock()
+
+	logger.Verbosef("[NewState] 상세: Channel=%s, Uniqueid=%s, ChannelState=%d, Connected=%s(%q)",
+		msg["Channel"], uid, stateInt, cidNum, cidName)
+
+	if shouldPublish {
+		s.syncDeviceStateIfChanged(ctx, exten, snap)
+	}
 }
 
-// handlerHangup 통화 종료(Hangup) 이벤트를 처리합니다.
-func (s *SyncService) handlerHangup(ctx context.Context, msg ami.Message) {
-
+// handlerNewConnectedLine 통화 중 상대방 정보 변경(NewConnectedLine) 이벤트를 처리합니다.
+func (s *SyncService) handlerNewConnectedLine(ctx context.Context, msg ami.Message) {
 	exten := extractExtenFromChannel(msg["Channel"])
-	deviceState := msg["ChannelStateDesc"]
-	if exten == "" || strings.Contains(exten, "unknown") {
-		zap.S().Warnf("[Hangup] 내선번호를 확인할 수 없어 무시: Channel=%s", msg["Channel"])
+	uid := msg["Uniqueid"]
+
+	if exten == "" || uid == "" || !s.isAllowedEndpoint(exten) {
 		return
 	}
 
-	logger.Verbosef("[Hangup] 상세: Channel=%s, Cause=%s(%s)", msg["Channel"], msg["Cause"], msg["Cause-txt"])
-	zap.S().Infof("[Hangup] %s 통화 종료 (%s)", exten, deviceState)
-	s.updateDeviceState(ctx, exten, "", "", DeviceStateIdle)
+	cidNum := normalizeConnectedLine(msg["ConnectedLineNum"])
+	cidName := normalizeConnectedLine(msg["ConnectedLineName"])
+	now := s.now()
+
+	s.stateMu.Lock()
+	view := s.getOrCreateViewLocked(exten)
+	ch := s.upsertChannelLocked(view, exten, uid, now)
+	ch.cidNum = cidNum
+	ch.cidName = cidName
+
+	shouldPublish := isActiveCallState(view.devState) && len(view.chans) > 0
+	var snap deviceStateSnapshot
+	if shouldPublish {
+		snap = view.snapshot(false)
+	}
+
+	s.stateMu.Unlock()
+
+	logger.Verbosef("[NewConnectedLine] 상세: Channel=%s, Uniqueid=%s, Connected=%s(%q)",
+		msg["Channel"], uid, cidNum, cidName)
+
+	if shouldPublish {
+		s.syncDeviceStateIfChanged(ctx, exten, snap)
+	}
 }
 
-// updateDeviceState Redis에 장치 상태를 저장합니다.
-func (s *SyncService) updateDeviceState(ctx context.Context, exten string,
-	connectedLineNum string, connectedLineName string, state DeviceState) {
-
-	// [통화 Class 설정]
-	// 기본은 'Normal'로 설정하고, ConnectedLineName이 'Broadcasting'인 경우 'Broadcast'로 설정
-	callClass := "Normal"
-	if strings.Contains(connectedLineName, "Broadcasting") {
-		callClass = "Broadcast"
-	}
-
-	// [Redis HASH 설정]
-	key := fmt.Sprintf("asterisk:exten:%s:device_state", exten)
-	err := s.redis.HSet(ctx, key,
-		"state", string(state),
-		"call_class", callClass,
-		"connected_line_num", connectedLineNum,
-		"connected_line_name", connectedLineName).Err()
-
-	if err != nil {
-		zap.S().Errorf("[Redis] DeviceState 저장 실패 (Exten: %s, State: %s): %v", exten, state, err)
+// handlerHoldChange 보류/보류해제(Hold/Unhold) 시 추적 중인 채널의 보류 플래그를 갱신합니다.
+// 미추적 Uniqueid에 대해서는 빈 메타를 생성하지 않아 재기동 직후 보존된 Redis 통화 메타가 덮이는 것을 방지합니다.
+func (s *SyncService) handlerHoldChange(ctx context.Context, msg ami.Message, onHold bool) {
+	uid := msg["Uniqueid"]
+	if uid == "" {
 		return
 	}
 
-	// [상태 변경 이벤트 발행 (Pub/Sub)]
+	now := s.now()
+
+	s.stateMu.Lock()
+	exten := extractExtenFromChannel(msg["Channel"])
+	if exten == "" {
+		exten = s.chanIndex[uid]
+	}
+
+	if exten == "" || !s.isAllowedEndpointLocked(exten) {
+		s.stateMu.Unlock()
+		return
+	}
+
+	view, ok := s.views[exten]
+	if !ok {
+		s.stateMu.Unlock()
+		return
+	}
+
+	ch, exists := view.chans[uid]
+	if !exists {
+		s.stateMu.Unlock()
+		return
+	}
+
+	ch.onHold = onHold
+	ch.updated = now
+
+	shouldPublish := isActiveCallState(view.devState) && len(view.chans) > 0
+	var snap deviceStateSnapshot
+	if shouldPublish {
+		snap = view.snapshot(false)
+	}
+
+	s.stateMu.Unlock()
+
+	if shouldPublish {
+		s.syncDeviceStateIfChanged(ctx, exten, snap)
+	}
+}
+
+// handlerRename 채널 이름 변경(Rename: Masquerade/Pickup/Zombie 등) 시 채널 소유 내선을 재매핑합니다.
+func (s *SyncService) handlerRename(ctx context.Context, msg ami.Message) {
+	uid := msg["Uniqueid"]
+	if uid == "" {
+		return
+	}
+
+	newExten := extractExtenFromChannel(msg["Newname"])
+	now := s.now()
+
+	var (
+		oldExten   string
+		oldSnap    deviceStateSnapshot
+		pubOld     bool
+		newSnap    deviceStateSnapshot
+		pubNew     bool
+		movedEntry *chanMeta
+	)
+
+	s.stateMu.Lock()
+	oldExten = s.chanIndex[uid]
+	if oldExten == "" {
+		oldExten = extractExtenFromChannel(msg["Channel"])
+	}
+
+	if oldExten != "" {
+		if oldView, ok := s.views[oldExten]; ok {
+			if ch, exists := oldView.chans[uid]; exists {
+				movedEntry = ch
+				delete(oldView.chans, uid)
+			}
+
+			if len(oldView.chans) > 0 && isActiveCallState(oldView.devState) {
+				oldSnap = oldView.snapshot(false)
+				pubOld = true
+			}
+		}
+
+		delete(s.chanIndex, uid)
+	}
+
+	if movedEntry != nil && newExten != "" && s.isAllowedEndpointLocked(newExten) {
+		newView := s.getOrCreateViewLocked(newExten)
+		movedEntry.exten = newExten
+		movedEntry.updated = now
+		newView.chans[uid] = movedEntry
+		s.chanIndex[uid] = newExten
+
+		if isActiveCallState(newView.devState) {
+			newSnap = newView.snapshot(false)
+			pubNew = true
+		}
+	}
+
+	s.stateMu.Unlock()
+
+	if pubOld && oldExten != newExten {
+		s.syncDeviceStateIfChanged(ctx, oldExten, oldSnap)
+	}
+
+	if pubNew {
+		s.syncDeviceStateIfChanged(ctx, newExten, newSnap)
+	}
+}
+
+// handlerHangup 통화 종료(Hangup) 시 종료된 채널 메타를 제거합니다.
+// 남은 채널이 없으면 Idle로 직접 바꾸지 않고 Asterisk의 DeviceStateChange(NOT_INUSE)를 기다립니다.
+func (s *SyncService) handlerHangup(ctx context.Context, msg ami.Message) {
+	uid := msg["Uniqueid"]
+	if uid == "" {
+		zap.S().Warnf("[Hangup] Uniqueid가 비어 있어 무시: Channel=%q", msg["Channel"])
+		return
+	}
+
+	var (
+		exten         string
+		shouldPublish bool
+		snap          deviceStateSnapshot
+	)
+
+	s.stateMu.Lock()
+	exten = s.chanIndex[uid]
+	if exten == "" {
+		exten = extractExtenFromChannel(msg["Channel"])
+	}
+
+	if exten == "" {
+		s.stateMu.Unlock()
+		return
+	}
+
+	delete(s.chanIndex, uid)
+	if view, ok := s.views[exten]; ok {
+		delete(view.chans, uid)
+		if len(view.chans) > 0 && isActiveCallState(view.devState) {
+			snap = view.snapshot(false)
+			shouldPublish = true
+		}
+	}
+
+	s.stateMu.Unlock()
+
+	logger.Verbosef("[Hangup] 상세: Channel=%s, Uniqueid=%s, Cause=%s(%s)",
+		msg["Channel"], uid, msg["Cause"], msg["Cause-txt"])
+
+	if shouldPublish {
+		s.syncDeviceStateIfChanged(ctx, exten, snap)
+	}
+}
+
+// syncDeviceStateIfChanged Redis의 현재 값과 비교해 변경된 경우에만 저장하고 이벤트를 발행합니다.
+func (s *SyncService) syncDeviceStateIfChanged(ctx context.Context, exten string, snap deviceStateSnapshot) {
+	key := fmt.Sprintf("asterisk:exten:%s:device_state", exten)
+	preserveFlag := "0"
+	if snap.preserveMeta {
+		preserveFlag = "1"
+	}
+
+	s.redisWriteMu.Lock()
+	cmd := syncDeviceStateIfChangedScript.Run(ctx, s.redis, []string{key},
+		string(snap.state),
+		snap.callClass,
+		snap.connectedLineNum,
+		snap.connectedLineName,
+		preserveFlag)
+	changed, finalClass, finalNum, finalName, err := parseDeviceStateScriptResult(cmd)
+	s.redisWriteMu.Unlock()
+	if err != nil {
+		zap.S().Errorf("[Redis] DeviceState 비교-설정 실패 (Exten: %s, State: %s): %v", exten, snap.state, err)
+		return
+	}
+
+	if !changed {
+		return
+	}
+
 	event := DeviceStateChangeEvent{
 		EventType:         "DeviceState",
-		CallClass:         callClass,
+		CallClass:         finalClass,
 		Exten:             exten,
-		State:             string(state),
-		ConnectedLineNum:  connectedLineNum,
-		ConnectedLineName: connectedLineName,
-		Timestamp:         time.Now().Local().Format(time.RFC3339),
+		State:             string(snap.state),
+		ConnectedLineNum:  finalNum,
+		ConnectedLineName: finalName,
+		Timestamp:         s.now().Local().Format(time.RFC3339),
 	}
 
 	s.publishEvent(ctx, "asterisk:device_state", "DeviceState", event)
+}
+
+func (s *SyncService) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+
+	return time.Now()
+}
+
+func (s *SyncService) updateKnownEndpoints(buffer map[string]EndpointData, complete bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if complete {
+		next := make(map[string]struct{}, len(buffer))
+		for dev := range buffer {
+			next[dev] = struct{}{}
+		}
+
+		s.knownEndpoints = next
+
+		return
+	}
+
+	for dev := range buffer {
+		s.knownEndpoints[dev] = struct{}{}
+	}
+}
+
+func (s *SyncService) recordContactUpdate(exten string, now time.Time) {
+	if exten == "" {
+		return
+	}
+
+	s.stateMu.Lock()
+	s.knownEndpoints[exten] = struct{}{}
+	view := s.getOrCreateViewLocked(exten)
+	view.lastContactAt = now
+	s.stateMu.Unlock()
+}
+
+func (s *SyncService) shouldSyncFullSyncReachability(exten string) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	view, ok := s.views[exten]
+	if !ok {
+		return true
+	}
+
+	if !s.syncStartedAt.IsZero() && !view.lastContactAt.IsZero() && !view.lastContactAt.Before(s.syncStartedAt) {
+		return false
+	}
+
+	return true
+}
+
+func (s *SyncService) isAllowedEndpoint(exten string) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	return s.isAllowedEndpointLocked(exten)
+}
+
+func (s *SyncService) isAllowedEndpointLocked(exten string) bool {
+	if exten == "" {
+		return false
+	}
+
+	if len(s.knownEndpoints) == 0 {
+		return true
+	}
+
+	_, ok := s.knownEndpoints[exten]
+
+	return ok
+}
+
+func (s *SyncService) getOrCreateViewLocked(exten string) *extenView {
+	view, ok := s.views[exten]
+	if !ok {
+		view = &extenView{
+			chans: make(map[string]*chanMeta),
+		}
+		s.views[exten] = view
+	}
+
+	return view
+}
+
+func (s *SyncService) upsertChannelLocked(view *extenView, exten string, uid string, now time.Time) *chanMeta {
+	if prevExten, ok := s.chanIndex[uid]; ok && prevExten != exten {
+		if prevView, exists := s.views[prevExten]; exists {
+			delete(prevView.chans, uid)
+		}
+	}
+
+	ch, ok := view.chans[uid]
+	if !ok {
+		ch = &chanMeta{
+			exten:    exten,
+			uniqueid: uid,
+		}
+		view.chans[uid] = ch
+	}
+
+	ch.exten = exten
+	ch.updated = now
+	s.chanIndex[uid] = exten
+
+	return ch
+}
+
+func (s *SyncService) gcStaleChannelsLocked(view *extenView, now time.Time) {
+	for uid, ch := range view.chans {
+		if now.Sub(ch.updated) >= staleChannelGracePeriod {
+			delete(view.chans, uid)
+			delete(s.chanIndex, uid)
+		}
+	}
+}
+
+func (s *SyncService) applyFullSyncDeviceState(exten string, state DeviceState) (deviceStateSnapshot, bool) {
+	now := s.now()
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	view := s.getOrCreateViewLocked(exten)
+
+	// 전체 동기화 시작 이후 실시간 DeviceStateChange가 먼저 도착했다면 오래된 EndpointList 값으로 덮어쓰지 않습니다.
+	if !s.syncStartedAt.IsZero() && !view.lastDSCAt.IsZero() && !view.lastDSCAt.Before(s.syncStartedAt) {
+		return deviceStateSnapshot{}, false
+	}
+
+	view.devState = state
+	if state == DeviceStateIdle || state == DeviceStateUnavailable {
+		s.gcStaleChannelsLocked(view, now)
+	}
+
+	preserveMeta := isActiveCallState(state) && len(view.chans) == 0
+
+	return view.snapshot(preserveMeta), true
+}
+
+func (v *extenView) snapshot(preserveMeta bool) deviceStateSnapshot {
+	snap := deviceStateSnapshot{
+		state:        v.devState,
+		callClass:    "Normal",
+		preserveMeta: preserveMeta,
+	}
+
+	if !isActiveCallState(v.devState) {
+		return snap
+	}
+
+	rep := selectRepresentativeChannel(v.chans)
+	if rep == nil {
+		return snap
+	}
+
+	snap.connectedLineNum = rep.cidNum
+	snap.connectedLineName = rep.cidName
+	if strings.Contains(rep.cidName, "Broadcasting") {
+		snap.callClass = "Broadcast"
+	}
+
+	return snap
+}
+
+func selectRepresentativeChannel(chans map[string]*chanMeta) *chanMeta {
+	var best *chanMeta
+	bestRank := -1
+
+	for _, ch := range chans {
+		rank := channelMetaPriority(ch)
+		if best == nil || isBetterRepresentative(ch, rank, best, bestRank) {
+			best = ch
+			bestRank = rank
+		}
+	}
+
+	return best
+}
+
+func channelMetaPriority(ch *chanMeta) int {
+	switch {
+	case ch.chanState == chanStateUp && !ch.onHold:
+		return 5
+	case ch.chanState == chanStateUp && ch.onHold:
+		return 4
+	case ch.chanState == chanStateBusy:
+		return 3
+	case ch.chanState == chanStateRing:
+		return 2
+	case ch.chanState == chanStateRinging:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isBetterRepresentative(cand *chanMeta, candRank int, cur *chanMeta, curRank int) bool {
+	if candRank != curRank {
+		return candRank > curRank
+	}
+
+	candHasInfo := cand.cidNum != "" || cand.cidName != ""
+	curHasInfo := cur.cidNum != "" || cur.cidName != ""
+	if candHasInfo != curHasInfo {
+		return candHasInfo
+	}
+
+	if !cand.updated.Equal(cur.updated) {
+		return cand.updated.After(cur.updated)
+	}
+
+	return cand.uniqueid < cur.uniqueid
+}
+
+func isActiveCallState(state DeviceState) bool {
+	switch state {
+	case DeviceStateUse, DeviceStateBusy, DeviceStateRinging, DeviceStateRingUse, DeviceStateHold:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeConnectedLine(val string) string {
+	if val == "<unknown>" {
+		return ""
+	}
+
+	return val
+}
+
+func parseDeviceStateScriptResult(cmd *goredis.Cmd) (bool, string, string, string, error) {
+	res, err := cmd.Result()
+	if err != nil {
+		return false, "", "", "", err
+	}
+
+	arr, ok := res.([]any)
+	if !ok || len(arr) < 4 {
+		return false, "", "", "", fmt.Errorf("예상하지 못한 Lua 반환 형식: %T", res)
+	}
+
+	changedVal, ok := arr[0].(int64)
+	if !ok {
+		return false, "", "", "", fmt.Errorf("예상하지 못한 changed 타입: %T", arr[0])
+	}
+
+	classStr, _ := arr[1].(string)
+	numStr, _ := arr[2].(string)
+	nameStr, _ := arr[3].(string)
+
+	return changedVal == 1, classStr, numStr, nameStr, nil
 }
 
 // updateReachableState Redis에 네트워크 상태를 저장하고 이벤트를 Pipeline(1 RTT)으로 발행합니다.
@@ -882,9 +1585,10 @@ func (s *SyncService) updateReachableState(ctx context.Context,
 		State:     string(state),
 		IPAddress: ipaddr,
 		UserAgent: userAgent,
-		Timestamp: time.Now().Local().Format(time.RFC3339),
+		Timestamp: s.now().Local().Format(time.RFC3339),
 	}
 
+	s.redisWriteMu.Lock()
 	pipe := s.redis.Pipeline()
 	pipe.HSet(ctx, key,
 		"state", string(state),
@@ -897,7 +1601,10 @@ func (s *SyncService) updateReachableState(ctx context.Context,
 		pipe.Publish(ctx, "asterisk:reachable_state", payload)
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil {
+	_, err := pipe.Exec(ctx)
+	s.redisWriteMu.Unlock()
+
+	if err != nil {
 		zap.S().Errorf("[Redis] ReachableState 저장/발행 실패 (Exten: %s, State: %s): %v", exten, state, err)
 	}
 }
@@ -915,24 +1622,24 @@ func (s *SyncService) publishEvent(ctx context.Context, channel string, eventNam
 	}
 }
 
-// parseDeviceState DeviceState 문자열을 표준 DeviceState 변환합니다.
+// parseDeviceState EndpointList 및 DeviceStateChange 문자열을 표준 DeviceState로 변환합니다.
 func parseDeviceState(state string) DeviceState {
 	switch state {
-	case "Not in use":
+	case "Not in use", "NOT_INUSE":
 		return DeviceStateIdle
-	case "In use":
+	case "In use", "INUSE":
 		return DeviceStateUse
-	case "Busy":
+	case "Busy", "BUSY":
 		return DeviceStateBusy
-	case "Ringing":
+	case "Ringing", "RINGING":
 		return DeviceStateRinging
-	case "Ring+Inuse":
+	case "Ring+Inuse", "RINGINUSE":
 		return DeviceStateRingUse
-	case "On Hold":
+	case "On Hold", "ONHOLD":
 		return DeviceStateHold
-	case "Unavailable":
+	case "Unavailable", "UNAVAILABLE":
 		return DeviceStateUnavailable
-	case "Unknown", "Invalid":
+	case "Unknown", "UNKNOWN", "Invalid", "INVALID":
 		return DeviceStateUnknown
 	default:
 		return DeviceStateUnknown
@@ -953,45 +1660,42 @@ func parseContactState(state string) ReachableState {
 	}
 }
 
-// parseChannelState 정수형 ChannelState를 표준 DeviceState로 변환합니다.
-func parseChannelState(state int) DeviceState {
-	switch state {
-	case chanStateRing, chanStateRinging:
-		return DeviceStateRinging
-	case chanStateUp:
-		return DeviceStateUse
-	case chanStateBusy:
-		return DeviceStateBusy
-	default:
-		return DeviceStateUnknown
-	}
-}
-
-// extractSipIPv4는 `sip:` 뒤에 오는 IPv4 주소를 반환.
+// extractSipIPv4는 `sip:` 뒤에 오는 IPv4 주소를 반환합니다.
 func extractSipIPv4(s string) string {
-	// `sip:`뒤에 오는 IPv4 패턴 탐색
-	ipPattern := `(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)`
-	re := regexp.MustCompile(`sip:(?:[^@]+@)?(` + ipPattern + `)`)
-
-	// ip 확인
-	matches := re.FindStringSubmatch(s)
-
-	if len(matches) <= 0 {
-		return ""
-	}
-
-	return matches[1]
-}
-
-// extractExtenFromChannel 채널 정보(예: PJSIP/3000-000000e6)에서 내선번호를 추출합니다.
-func extractExtenFromChannel(channel string) string {
-	// `TECH/EXTEN-ID` 형식에서 내선번호(EXTEN) 추출
-	re := regexp.MustCompile(`^[A-Za-z0-9_]+/([^-@]+)`)
-	matches := re.FindStringSubmatch(channel)
-
+	matches := sipIPv4Regex.FindStringSubmatch(s)
 	if len(matches) <= 1 {
 		return ""
 	}
 
 	return matches[1]
+}
+
+// extractExtenFromChannel PJSIP 채널 문자열(예: PJSIP/3000-000000e6)에서 엔드포인트(내선) 이름을 추출합니다.
+// Local/, SIP/, IAX2/ 및 <ZOMBIE> 채널은 빈 문자열을 반환하여 무시합니다.
+func extractExtenFromChannel(channel string) string {
+	matches := pjsipChannelRegex.FindStringSubmatch(channel)
+	if len(matches) <= 1 {
+		return ""
+	}
+
+	exten := matches[1]
+	if strings.Contains(exten, "unknown") {
+		return ""
+	}
+
+	return exten
+}
+
+// extractExtenFromDevice DeviceStateChange의 Device 문자열(예: PJSIP/3000)에서 엔드포인트 이름을 추출합니다.
+func extractExtenFromDevice(device string) string {
+	if !strings.HasPrefix(device, "PJSIP/") {
+		return ""
+	}
+
+	exten := strings.TrimPrefix(device, "PJSIP/")
+	if exten == "" || strings.Contains(exten, "unknown") {
+		return ""
+	}
+
+	return exten
 }
