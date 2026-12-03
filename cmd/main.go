@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	ami "common_lib/asterisk"
 	"common_lib/logger"
@@ -114,7 +116,12 @@ func run() int {
 	defer amiClient.Close()
 
 	zap.S().Info("Asterisk AMI에 연결합니다.")
-	if err := amiClient.Connect(); err != nil {
+	if err := connectAMIWithRetry(ctx, amiClient.Connect, amiConnectMaxAttempts, amiConnectInitialBackoff, amiConnectMaxBackoff); err != nil {
+		if errors.Is(err, context.Canceled) {
+			zap.S().Info("종료 신호를 수신하여 Asterisk AMI 연결 시도를 중단합니다.")
+			return 0
+		}
+
 		zap.S().Errorf("Asterisk AMI 연결 오류: %v", err)
 		return 1
 	}
@@ -125,4 +132,100 @@ func run() int {
 	<-ctx.Done()
 	zap.S().Info("종료 신호를 수신했습니다. 정상 종료를 시작합니다.")
 	return 0
+}
+
+const (
+	amiConnectMaxAttempts    = 10
+	amiConnectInitialBackoff = 1 * time.Second
+	amiConnectMaxBackoff     = 30 * time.Second
+)
+
+// connectAMIWithRetry는 최초 AMI 연결을 유한 지수 백오프로 재시도합니다.
+// ctx가 취소되면 대기를 즉시 중단하고 ctx.Err()를 반환합니다.
+func connectAMIWithRetry(ctx context.Context, connect func() error, maxAttempts int, initialBackoff, maxBackoff time.Duration) error {
+	return connectAMIWithRetryWait(ctx, connect, waitWithContext, maxAttempts, initialBackoff, maxBackoff)
+}
+
+func connectAMIWithRetryWait(
+	ctx context.Context,
+	connect func() error,
+	wait func(context.Context, time.Duration) error,
+	maxAttempts int,
+	initialBackoff time.Duration,
+	maxBackoff time.Duration,
+) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	if initialBackoff < 0 {
+		initialBackoff = 0
+	}
+
+	if maxBackoff < initialBackoff {
+		maxBackoff = initialBackoff
+	}
+
+	backoff := initialBackoff
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		lastErr = connect()
+		if lastErr == nil {
+			return nil
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if attempt == maxAttempts {
+			break
+		}
+
+		zap.S().Warnf("Asterisk AMI 초기 연결 실패 (%d/%d), %s 후 재시도합니다: %v", attempt, maxAttempts, backoff, lastErr)
+
+		if err := wait(ctx, backoff); err != nil {
+			return err
+		}
+
+		backoff = nextBackoff(backoff, maxBackoff)
+	}
+
+	return fmt.Errorf("최대 연결 시도 횟수(%d회) 초과: %w", maxAttempts, lastErr)
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func nextBackoff(current, maxBackoff time.Duration) time.Duration {
+	if current < 0 {
+		current = 0
+	}
+
+	if maxBackoff < current {
+		maxBackoff = current
+	}
+
+	if current >= maxBackoff {
+		return maxBackoff
+	}
+
+	if current > maxBackoff/2 {
+		return maxBackoff
+	}
+
+	return current * 2
 }
