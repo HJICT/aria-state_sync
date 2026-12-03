@@ -197,18 +197,7 @@ func newTestSyncServiceWithMiniRedis(t *testing.T) (*SyncService, *miniredis.Min
 
 	svc := NewSyncService(nil, &redis.RedisClient{Client: rdb}, time.Hour)
 	t.Cleanup(func() {
-		svc.bufferMu.Lock()
-		if svc.contactSyncTimer != nil {
-			svc.contactSyncTimer.Stop()
-			svc.contactSyncTimer = nil
-		}
-
-		if svc.bufferTimer != nil {
-			svc.bufferTimer.Stop()
-			svc.bufferTimer = nil
-		}
-
-		svc.bufferMu.Unlock()
+		svc.stopTimers()
 	})
 
 	return svc, mr
@@ -1250,4 +1239,469 @@ func TestConcurrentFlushAndEventHandlers(t *testing.T) {
 	}()
 
 	wg.Wait()
+}
+
+func TestExtractIPFromHostPort(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "IP와 포트", input: "192.168.1.10:5060", want: "192.168.1.10"},
+		{name: "IP만 존재", input: "192.168.1.10", want: "192.168.1.10"},
+		{name: "앞뒤 공백 포함", input: "  10.0.0.1:5161 ", want: "10.0.0.1"},
+		{name: "알 수 없는 문자열 무시", input: "<unknown>", want: ""},
+		{name: "유효하지 않은 호스트 무시", input: "not-an-ip:5060", want: ""},
+		{name: "빈 문자열", input: "", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractIPFromHostPort(tt.input); got != tt.want {
+				t.Errorf("extractIPFromHostPort(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHandlerContactStateChange_TriggersSyncEvenWithPrevUA(t *testing.T) {
+	for _, status := range []string{"Reachable", "Updated", "Created", "NonQualified"} {
+		t.Run("기존_UA_존재_"+status+"_수신_시_ContactSync_예약", func(t *testing.T) {
+			svc, mr := newTestSyncServiceWithMiniRedis(t)
+			ctx := context.Background()
+
+			reachKey := "asterisk:exten:1001:reachability"
+			mr.HSet(reachKey, "state", string(ReachableStateAvailable), "ip_address", "192.168.1.50", "user_agent", "Yealink SIP-T46S")
+
+			svc.handlerContactStateChange(ctx, ami.Message{
+				"EndpointName":  "1001",
+				"ContactStatus": status,
+				"URI":           "sip:1001@192.168.1.50:5060",
+			})
+
+			svc.bufferMu.Lock()
+			timerSet := svc.contactSyncTimer != nil
+			_, queued := svc.pendingContactEndpoints["1001"]
+			svc.bufferMu.Unlock()
+
+			if !timerSet {
+				t.Errorf("status=%s: contactSyncTimer가 설정되어야 합니다", status)
+			}
+
+			if !queued {
+				t.Errorf("status=%s: pendingContactEndpoints에 1001이 등록되어야 합니다", status)
+			}
+		})
+	}
+
+	for _, status := range []string{"Unreachable", "Removed"} {
+		t.Run("비가용_"+status+"_수신_시_ContactSync_미예약", func(t *testing.T) {
+			svc, mr := newTestSyncServiceWithMiniRedis(t)
+			ctx := context.Background()
+
+			reachKey := "asterisk:exten:1001:reachability"
+			mr.HSet(reachKey, "state", string(ReachableStateAvailable), "ip_address", "192.168.1.50", "user_agent", "Yealink SIP-T46S")
+
+			svc.handlerContactStateChange(ctx, ami.Message{
+				"EndpointName":  "1001",
+				"ContactStatus": status,
+				"URI":           "sip:1001@192.168.1.50:5060",
+			})
+
+			svc.bufferMu.Lock()
+			timerSet := svc.contactSyncTimer != nil
+			pendingLen := len(svc.pendingContactEndpoints)
+			svc.bufferMu.Unlock()
+
+			if timerSet || pendingLen != 0 {
+				t.Errorf("status=%s: 비가용 상태에서는 ContactSync가 예약되지 않아야 합니다 (timer=%v, pending=%d)", status, timerSet, pendingLen)
+			}
+		})
+	}
+}
+
+func TestHandlerContactStatusDetail(t *testing.T) {
+	t.Run("단말 교체 시 UserAgent 변경되면 Redis 갱신 및 ReachableState 발행", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1001:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.50",
+			"user_agent", "Yealink SIP-T46S")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1001",
+			"UserAgent":    "MicroSIP/3.21.3",
+			"URI":          "sip:1001@192.168.1.60:5060",
+			"Status":       "Reachable",
+		})
+
+		if got := mr.HGet(reachKey, "user_agent"); got != "MicroSIP/3.21.3" {
+			t.Errorf("user_agent = %q, want %q", got, "MicroSIP/3.21.3")
+		}
+
+		if got := mr.HGet(reachKey, "ip_address"); got != "192.168.1.60" {
+			t.Errorf("ip_address = %q, want %q", got, "192.168.1.60")
+		}
+
+		msg, ok := receiveMessageWithTimeout(reachSub, 500*time.Millisecond)
+		if !ok {
+			t.Fatal("UserAgent 변경 시 ReachableState 이벤트가 발행되어야 합니다")
+		}
+
+		var ev ReachableStateChangeEvent
+		if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+			t.Fatalf("ReachableState 이벤트 역직렬화 실패: %v", err)
+		}
+
+		if ev.Exten != "1001" || ev.State != string(ReachableStateAvailable) || ev.IPAddress != "192.168.1.60" || ev.UserAgent != "MicroSIP/3.21.3" {
+			t.Errorf("발행된 이벤트 불일치: %+v", ev)
+		}
+	})
+
+	t.Run("UserAgent와 IP가 동일하면 중복 발행하지 않음", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1001:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.50",
+			"user_agent", "Yealink SIP-T46S")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1001",
+			"UserAgent":    "Yealink SIP-T46S",
+			"URI":          "sip:1001@192.168.1.50:5060",
+			"Status":       "Reachable",
+		})
+
+		if msg, ok := receiveMessageWithTimeout(reachSub, 100*time.Millisecond); ok {
+			t.Errorf("변경 사항이 없는데 이벤트가 발행되었습니다: %s", msg.Payload)
+		}
+	})
+
+	t.Run("URI 없이 ViaAddress(IP:Port)만 있는 경우 포트 분리 후 IP 반영", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1002:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.50",
+			"user_agent", "OldPhone/1.0")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1002",
+			"UserAgent":    "NewPhone/2.0",
+			"ViaAddress":   "192.168.1.77:5161",
+			"Status":       "Reachable",
+		})
+
+		if got := mr.HGet(reachKey, "ip_address"); got != "192.168.1.77" {
+			t.Errorf("ip_address = %q, want %q", got, "192.168.1.77")
+		}
+
+		if got := mr.HGet(reachKey, "user_agent"); got != "NewPhone/2.0" {
+			t.Errorf("user_agent = %q, want %q", got, "NewPhone/2.0")
+		}
+
+		if _, ok := receiveMessageWithTimeout(reachSub, 500*time.Millisecond); !ok {
+			t.Fatal("ReachableState 이벤트가 발행되어야 합니다")
+		}
+	})
+
+	t.Run("Status가 Unreachable인 ContactStatusDetail은 무시", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1003:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.50",
+			"user_agent", "ActivePhone/1.0")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1003",
+			"UserAgent":    "StalePhone/0.9",
+			"URI":          "sip:1003@192.168.1.99:5060",
+			"Status":       "Unreachable",
+		})
+
+		if got := mr.HGet(reachKey, "user_agent"); got != "ActivePhone/1.0" {
+			t.Errorf("user_agent가 변경되면 안 됩니다: got %q", got)
+		}
+
+		if msg, ok := receiveMessageWithTimeout(reachSub, 100*time.Millisecond); ok {
+			t.Errorf("Unreachable ContactStatusDetail로 이벤트가 발행되면 안 됩니다: %s", msg.Payload)
+		}
+	})
+
+	t.Run("Redis 키가 미존재하면 생성하지 않고 미발행", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1099",
+			"UserAgent":    "NewPhone/1.0",
+			"URI":          "sip:1099@192.168.1.99:5060",
+			"Status":       "Reachable",
+		})
+
+		if mr.Exists("asterisk:exten:1099:reachability") {
+			t.Error("기존 reachability 키가 없을 때 새 키를 생성하면 안 됩니다")
+		}
+
+		if msg, ok := receiveMessageWithTimeout(reachSub, 100*time.Millisecond); ok {
+			t.Errorf("키 미존재 시 이벤트가 발행되면 안 됩니다: %s", msg.Payload)
+		}
+	})
+
+	t.Run("IP 정보가 비어 있으면 기존 IP 보존 후 새 UA만 갱신 및 발행", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1004:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.44",
+			"user_agent", "OldUA/1.0")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1004",
+			"UserAgent":    "NewUA/2.0",
+			"Status":       "Reachable",
+		})
+
+		if got := mr.HGet(reachKey, "ip_address"); got != "192.168.1.44" {
+			t.Errorf("기존 ip_address가 보존되어야 합니다: got %q", got)
+		}
+
+		if got := mr.HGet(reachKey, "user_agent"); got != "NewUA/2.0" {
+			t.Errorf("user_agent = %q, want %q", got, "NewUA/2.0")
+		}
+
+		msg, ok := receiveMessageWithTimeout(reachSub, 500*time.Millisecond)
+		if !ok {
+			t.Fatal("ReachableState 이벤트가 발행되어야 합니다")
+		}
+
+		var ev ReachableStateChangeEvent
+		if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+			t.Fatalf("역직렬화 실패: %v", err)
+		}
+
+		if ev.IPAddress != "192.168.1.44" || ev.UserAgent != "NewUA/2.0" {
+			t.Errorf("발행된 이벤트 불일치: %+v", ev)
+		}
+	})
+
+	t.Run("UA 동일하고 IP만 변경된 경우 갱신 및 발행", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+		ctx := context.Background()
+
+		reachKey := "asterisk:exten:1005:reachability"
+		mr.HSet(reachKey,
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.50",
+			"user_agent", "SameUA/1.0")
+
+		svc.handlerContactStatusDetail(ctx, ami.Message{
+			"EndpointName": "1005",
+			"UserAgent":    "SameUA/1.0",
+			"URI":          "sip:1005@192.168.1.55:5060",
+			"Status":       "Reachable",
+		})
+
+		if got := mr.HGet(reachKey, "ip_address"); got != "192.168.1.55" {
+			t.Errorf("ip_address = %q, want %q", got, "192.168.1.55")
+		}
+
+		if _, ok := receiveMessageWithTimeout(reachSub, 500*time.Millisecond); !ok {
+			t.Fatal("IP 변경 시 ReachableState 이벤트가 발행되어야 합니다")
+		}
+	})
+}
+
+func TestFlushContactBuffer_PublishesOnlyChangedAndCountsEmptyUA(t *testing.T) {
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
+	ctx := context.Background()
+
+	mr.HSet("asterisk:exten:1001:reachability",
+		"state", string(ReachableStateAvailable),
+		"ip_address", "192.168.1.10",
+		"user_agent", "SameUA/1.0")
+	mr.HSet("asterisk:exten:1002:reachability",
+		"state", string(ReachableStateAvailable),
+		"ip_address", "192.168.1.20",
+		"user_agent", "OldUA/1.0")
+
+	svc.handlerContactList(ctx, ami.Message{
+		"Endpoint":  "1001",
+		"UserAgent": "SameUA/1.0",
+		"ViaAddr":   "192.168.1.10",
+	})
+	svc.handlerContactList(ctx, ami.Message{
+		"Endpoint":  "1002",
+		"UserAgent": "NewUA/2.0",
+		"ViaAddr":   "192.168.1.21",
+	})
+	// UA가 비어 있는 Contact도 수신 카운트에 포함되어 ContactListComplete 시 즉시 flush되어야 합니다.
+	svc.handlerContactList(ctx, ami.Message{
+		"Endpoint":  "1003",
+		"UserAgent": "",
+		"ViaAddr":   "192.168.1.30",
+	})
+	svc.handlerContactListComplete(ctx, ami.Message{
+		"ListItems": "3",
+	})
+
+	if got := mr.HGet("asterisk:exten:1002:reachability", "user_agent"); got != "NewUA/2.0" {
+		t.Errorf("1002 user_agent = %q, want %q", got, "NewUA/2.0")
+	}
+
+	if got := mr.HGet("asterisk:exten:1002:reachability", "ip_address"); got != "192.168.1.21" {
+		t.Errorf("1002 ip_address = %q, want %q", got, "192.168.1.21")
+	}
+
+	msg, ok := receiveMessageWithTimeout(reachSub, 500*time.Millisecond)
+	if !ok {
+		t.Fatal("변경된 단말(1002)에 대한 ReachableState 이벤트가 발행되어야 합니다")
+	}
+
+	var ev ReachableStateChangeEvent
+	if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+		t.Fatalf("ReachableState 이벤트 역직렬화 실패: %v", err)
+	}
+
+	if ev.Exten != "1002" || ev.UserAgent != "NewUA/2.0" || ev.IPAddress != "192.168.1.21" {
+		t.Errorf("발행된 이벤트 불일치: %+v", ev)
+	}
+
+	if extra, ok := receiveMessageWithTimeout(reachSub, 100*time.Millisecond); ok {
+		t.Errorf("변경되지 않은 단말(1001)에 대해 중복 이벤트가 발행되었습니다: %s", extra.Payload)
+	}
+}
+
+func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
+	t.Run("Unreachable Contact는 정상 Contact를 덮어쓰지 않고 Uri IP를 우선 사용", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		ctx := context.Background()
+
+		mr.HSet("asterisk:exten:1001:reachability",
+			"state", string(ReachableStateAvailable),
+			"ip_address", "10.0.0.1",
+			"user_agent", "OldUA/1.0")
+
+		// 1. 가용 Contact 수신 (Uri IP와 ViaAddr IP가 다른 NAT 환경)
+		svc.handlerContactList(ctx, ami.Message{
+			"Endpoint":  "1001",
+			"UserAgent": "ActivePhone/2.0",
+			"Uri":       "sip:1001@192.168.10.20:5060",
+			"ViaAddr":   "172.16.0.99",
+			"Status":    "Reachable",
+		})
+		// 2. 뒤이어 도착한 Unreachable 구 Contact는 무시되어야 함
+		svc.handlerContactList(ctx, ami.Message{
+			"Endpoint":  "1001",
+			"UserAgent": "StalePhone/1.0",
+			"Uri":       "sip:1001@192.168.10.99:5060",
+			"Status":    "Unreachable",
+		})
+		svc.handlerContactListComplete(ctx, ami.Message{
+			"ListItems": "2",
+		})
+
+		if got := mr.HGet("asterisk:exten:1001:reachability", "user_agent"); got != "ActivePhone/2.0" {
+			t.Errorf("user_agent = %q, want %q", got, "ActivePhone/2.0")
+		}
+
+		if got := mr.HGet("asterisk:exten:1001:reachability", "ip_address"); got != "192.168.10.20" {
+			t.Errorf("Uri IP 우선 적용 필요: got %q, want %q", got, "192.168.10.20")
+		}
+	})
+
+	t.Run("ContactListComplete가 마지막 ContactList보다 먼저 도착해도 정상 flush", func(t *testing.T) {
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		ctx := context.Background()
+
+		mr.HSet("asterisk:exten:1002:reachability",
+			"state", string(ReachableStateAvailable),
+			"ip_address", "192.168.1.10",
+			"user_agent", "OldUA/1.0")
+
+		svc.handlerContactListComplete(ctx, ami.Message{
+			"ListItems": "1",
+		})
+		svc.handlerContactList(ctx, ami.Message{
+			"Endpoint":  "1002",
+			"UserAgent": "LateUA/2.0",
+			"Uri":       "sip:1002@192.168.1.10:5060",
+			"Status":    "Reachable",
+		})
+
+		if got := mr.HGet("asterisk:exten:1002:reachability", "user_agent"); got != "LateUA/2.0" {
+			t.Errorf("user_agent = %q, want %q", got, "LateUA/2.0")
+		}
+	})
+
+	t.Run("ListItems가 0이면 즉시 완료 처리되고 contactsRequested 해제", func(t *testing.T) {
+		svc, _ := newTestSyncServiceWithMiniRedis(t)
+		ctx := context.Background()
+
+		svc.bufferMu.Lock()
+		svc.contactsRequested = true
+		svc.bufferMu.Unlock()
+
+		svc.handlerContactListComplete(ctx, ami.Message{
+			"ListItems": "0",
+		})
+
+		svc.bufferMu.Lock()
+		requested := svc.contactsRequested
+		svc.bufferMu.Unlock()
+
+		if requested {
+			t.Error("ListItems=0 처리 후 contactsRequested는 false로 해제되어야 합니다")
+		}
+	})
+}
+
+func TestFlushPendingContactSync_CoalesceAndCancel(t *testing.T) {
+	svc, _ := newTestSyncServiceWithMiniRedis(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	svc.triggerDebouncedContactSync(ctx, "1001")
+	svc.triggerDebouncedContactSync(ctx, "1001")
+	svc.triggerDebouncedContactSync(ctx, "1002")
+
+	svc.bufferMu.Lock()
+	pendingCount := len(svc.pendingContactEndpoints)
+	svc.bufferMu.Unlock()
+
+	if pendingCount != 2 {
+		t.Fatalf("중복 제거된 pendingContactEndpoints 수 = %d, want 2", pendingCount)
+	}
+
+	cancel()
+	svc.flushPendingContactSync(ctx)
+
+	svc.bufferMu.Lock()
+	afterPending := len(svc.pendingContactEndpoints)
+	afterTimer := svc.contactSyncTimer
+	svc.bufferMu.Unlock()
+
+	if afterPending != 0 || afterTimer != nil {
+		t.Errorf("flushPendingContactSync 후 대기 큐와 타이머가 초기화되어야 합니다 (pending=%d, timer=%v)", afterPending, afterTimer)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,7 +50,13 @@ const (
 	chanStateBusy    = 7 // Busy
 )
 
-const staleChannelGracePeriod = 2 * time.Second
+const (
+	staleChannelGracePeriod   = 2 * time.Second
+	contactSyncCoalesceDelay  = 1 * time.Second
+	contactSyncBatchThreshold = 20
+	contactListTimeout        = 5 * time.Second
+	amiActionTimeout          = 5 * time.Second
+)
 
 var (
 	sipIPv4Regex      = regexp.MustCompile(`sip:(?:[^@]+@)?((?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))`)
@@ -83,17 +90,44 @@ type ContactItem struct {
 	IPAddress string
 }
 
-// updateContactScript 는 Redis에 대상 키가 존재하는 경우에만 UserAgent와 IPAddress를 업데이트하는 Lua 스크립트입니다.
+// updateContactScript 는 Redis에 대상 키가 존재하고 UserAgent 또는 IPAddress가 변경된 경우에만 업데이트하는 Lua 스크립트입니다.
+// 반환값: {changed(0|1), currentState, finalIP}
 var updateContactScript = goredis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    if ARGV[2] ~= '' then
-        redis.call('HSET', KEYS[1], 'user_agent', ARGV[1], 'ip_address', ARGV[2])
-    else
-        redis.call('HSET', KEYS[1], 'user_agent', ARGV[1])
-    end
-    return 1
+if redis.call('EXISTS', KEYS[1]) == 0 then
+    return {0, '', ''}
 end
-return 0
+
+local curState = redis.call('HGET', KEYS[1], 'state') or ''
+local curIP    = redis.call('HGET', KEYS[1], 'ip_address') or ''
+local curUA    = redis.call('HGET', KEYS[1], 'user_agent') or ''
+
+local nextUA = ARGV[1]
+local nextIP = ARGV[2]
+if nextIP == '' then
+    nextIP = curIP
+end
+
+if curUA == nextUA and curIP == nextIP then
+    return {0, curState, curIP}
+end
+
+if ARGV[2] ~= '' then
+    redis.call('HSET', KEYS[1], 'user_agent', nextUA, 'ip_address', nextIP)
+else
+    redis.call('HSET', KEYS[1], 'user_agent', nextUA)
+end
+
+return {1, curState, nextIP}
+`)
+
+// updateReachablePreserveUAScript 는 state와 ip_address를 갱신하면서 기존 user_agent를 원자적으로 보존하고 반환합니다.
+var updateReachablePreserveUAScript = goredis.NewScript(`
+local curUA = redis.call('HGET', KEYS[1], 'user_agent') or ''
+redis.call('HSET', KEYS[1],
+    'state', ARGV[1],
+    'ip_address', ARGV[2],
+    'user_agent', curUA)
+return curUA
 `)
 
 // syncDeviceStateIfChangedScript 는 Redis의 현재 DeviceState Hash 값과 비교하여 변경된 경우에만 저장합니다.
@@ -195,17 +229,20 @@ type SyncService struct {
 	redis        *redis.RedisClient
 	syncInterval time.Duration
 
-	bufferMu          sync.Mutex
-	endpointBuffer    map[string]EndpointData
-	bufferTimer       *time.Timer
-	expectedItems     int
-	contactsRequested bool
+	bufferMu             sync.Mutex
+	endpointBuffer       map[string]EndpointData
+	bufferTimer          *time.Timer
+	expectedItems        int
+	contactsRequested    bool
+	contactsResyncNeeded bool
 
-	contactSyncTimer   *time.Timer
-	contactMu          sync.Mutex
-	contactBuffer      map[string]ContactItem
-	contactBufferTimer *time.Timer
-	contactExpected    int
+	contactSyncTimer        *time.Timer
+	pendingContactEndpoints map[string]struct{}
+	contactMu               sync.Mutex
+	contactBuffer           map[string]ContactItem
+	contactBufferTimer      *time.Timer
+	contactExpected         int
+	contactReceived         int
 
 	stateMu        sync.Mutex
 	redisWriteMu   sync.Mutex
@@ -223,15 +260,16 @@ func NewSyncService(ami *ami.AmiClient, redis *redis.RedisClient, syncInterval t
 	}
 
 	return &SyncService{
-		ami:            ami,
-		redis:          redis,
-		syncInterval:   syncInterval,
-		endpointBuffer: make(map[string]EndpointData),
-		contactBuffer:  make(map[string]ContactItem),
-		views:          make(map[string]*extenView),
-		chanIndex:      make(map[string]string),
-		knownEndpoints: make(map[string]struct{}),
-		nowFunc:        time.Now,
+		ami:                     ami,
+		redis:                   redis,
+		syncInterval:            syncInterval,
+		endpointBuffer:          make(map[string]EndpointData),
+		pendingContactEndpoints: make(map[string]struct{}),
+		contactBuffer:           make(map[string]ContactItem),
+		views:                   make(map[string]*extenView),
+		chanIndex:               make(map[string]string),
+		knownEndpoints:          make(map[string]struct{}),
+		nowFunc:                 time.Now,
 	}
 }
 
@@ -257,6 +295,11 @@ func (s *SyncService) Start(ctx context.Context) {
 	// ContactListComplete 이벤트 처리 (Contact 정보 조회 완료)
 	s.ami.SubscribeEvent("ContactListComplete", func(msg ami.Message) {
 		s.handlerContactListComplete(ctx, msg)
+	})
+
+	// ContactStatusDetail 이벤트 처리 (단건 PJSIPShowEndpoint 조회 결과로 UserAgent 갱신)
+	s.ami.SubscribeEvent("ContactStatusDetail", func(msg ami.Message) {
+		s.handlerContactStatusDetail(ctx, msg)
 	})
 
 	// ContactStatus 이벤트 처리 (장치 상태 변경 감지)
@@ -322,6 +365,7 @@ func (s *SyncService) startPeriodicSync(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			s.stopTimers()
 			zap.S().Info("[SyncService] 주기 동기화 고루틴을 종료합니다.")
 			return
 		case <-ticker.C:
@@ -329,6 +373,30 @@ func (s *SyncService) startPeriodicSync(ctx context.Context) {
 			s.triggerFullSync(ctx)
 		}
 	}
+}
+
+// stopTimers 서비스 종료 시 활성화된 내부 타이머를 모두 정리합니다.
+func (s *SyncService) stopTimers() {
+	s.bufferMu.Lock()
+	if s.bufferTimer != nil {
+		s.bufferTimer.Stop()
+		s.bufferTimer = nil
+	}
+
+	if s.contactSyncTimer != nil {
+		s.contactSyncTimer.Stop()
+		s.contactSyncTimer = nil
+	}
+
+	s.bufferMu.Unlock()
+
+	s.contactMu.Lock()
+	if s.contactBufferTimer != nil {
+		s.contactBufferTimer.Stop()
+		s.contactBufferTimer = nil
+	}
+
+	s.contactMu.Unlock()
 }
 
 // checkActionResponse AMI 액션 응답이 Success가 아니면(예: 권한 부족, 잘못된 액션) 에러로 변환합니다.
@@ -344,13 +412,13 @@ func checkActionResponse(resp ami.Message) error {
 func (s *SyncService) triggerFullSync(ctx context.Context) {
 	// 이전 동기화(재접속으로 중단된 경우 등)에서 남은 부분 데이터가 새 동기화와 섞이지 않도록 초기화합니다.
 	s.bufferMu.Lock()
-	s.contactsRequested = false
 	s.endpointBuffer = make(map[string]EndpointData)
 	s.expectedItems = 0
 	if s.bufferTimer != nil {
 		s.bufferTimer.Stop()
 		s.bufferTimer = nil
 	}
+
 	s.bufferMu.Unlock()
 
 	s.stateMu.Lock()
@@ -458,7 +526,6 @@ func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
 	buffer := s.endpointBuffer
 	s.endpointBuffer = make(map[string]EndpointData)
 	s.expectedItems = 0
-	s.contactsRequested = false
 
 	if s.bufferTimer != nil {
 		s.bufferTimer.Stop()
@@ -743,39 +810,145 @@ func (s *SyncService) pruneDeletedViews(currentEndpoints map[string]EndpointData
 
 // requestContacts Contact 및 UserAgent 조회를 위해 PJSIPShowContacts 액션을 전송합니다.
 func (s *SyncService) requestContacts(ctx context.Context) {
-	if s.ami == nil {
+	if s.ami == nil || ctx.Err() != nil {
 		return
 	}
 
 	s.bufferMu.Lock()
 	if s.contactsRequested {
+		s.contactsResyncNeeded = true
 		s.bufferMu.Unlock()
+		zap.S().Debug("[SyncService] Contact 목록 조회가 이미 진행 중이어서 완료 후 재요청을 예약합니다.")
 		return
 	}
+
 	s.contactsRequested = true
+	s.contactsResyncNeeded = false
 	s.bufferMu.Unlock()
 
-	// Contact 버퍼 초기화
+	// Contact 버퍼 초기화 및 무응답 대비 타임아웃 타이머 시작
 	s.contactMu.Lock()
 	s.contactBuffer = make(map[string]ContactItem)
 	s.contactExpected = 0
+	s.contactReceived = 0
 	if s.contactBufferTimer != nil {
 		s.contactBufferTimer.Stop()
-		s.contactBufferTimer = nil
 	}
+
+	s.contactBufferTimer = time.AfterFunc(contactListTimeout, func() {
+		zap.S().Warn("[SyncService] ContactList 타임아웃(5초). 수신된 Contact까지만 업데이트합니다.")
+		s.flushContactBuffer(ctx)
+	})
 	s.contactMu.Unlock()
 
 	zap.S().Info("[SyncService] UserAgent 갱신을 위해 Contact 목록(PJSIPShowContacts)을 요청합니다.")
 
-	resp, err := s.ami.ActionContext(ctx, ami.Message{
+	reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
+	defer cancel()
+
+	resp, err := s.ami.ActionContext(reqCtx, ami.Message{
 		"Action": "PJSIPShowContacts",
 	})
 	if err == nil {
 		err = checkActionResponse(resp)
 	}
+
 	if err != nil {
+		s.contactMu.Lock()
+		if s.contactBufferTimer != nil {
+			s.contactBufferTimer.Stop()
+			s.contactBufferTimer = nil
+		}
+
+		s.contactMu.Unlock()
+
+		s.bufferMu.Lock()
+		s.contactsRequested = false
+		resync := s.contactsResyncNeeded
+		s.contactsResyncNeeded = false
+		s.bufferMu.Unlock()
+
 		zap.S().Errorf("[SyncService] PJSIPShowContacts 요청 실패: %v", err)
+
+		if resync && ctx.Err() == nil {
+			go s.requestContacts(ctx)
+		}
 	}
+}
+
+// requestEndpointDetail 단일 내선의 UserAgent 및 Contact 상세 조회를 위해 PJSIPShowEndpoint 액션을 전송합니다.
+func (s *SyncService) requestEndpointDetail(ctx context.Context, exten string) {
+	if s.ami == nil || exten == "" || ctx.Err() != nil {
+		return
+	}
+
+	zap.S().Debugf("[SyncService] 단말 UserAgent 갱신을 위해 PJSIPShowEndpoint를 요청합니다. (Endpoint: %s)", exten)
+
+	reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
+	defer cancel()
+
+	resp, err := s.ami.ActionContext(reqCtx, ami.Message{
+		"Action":   "PJSIPShowEndpoint",
+		"Endpoint": exten,
+	})
+	if err == nil {
+		err = checkActionResponse(resp)
+	}
+
+	if err != nil {
+		zap.S().Errorf("[SyncService] PJSIPShowEndpoint 요청 실패 (Endpoint: %s): %v", exten, err)
+	}
+}
+
+// handlerContactStatusDetail PJSIPShowEndpoint 응답(ContactStatusDetail)에서 UserAgent/IP를 추출해 변경 시 Redis 갱신 및 이벤트를 발행합니다.
+func (s *SyncService) handlerContactStatusDetail(ctx context.Context, msg ami.Message) {
+	endpoint := msg["EndpointName"]
+	userAgent := msg["UserAgent"]
+	status := msg["Status"]
+
+	if endpoint == "" || userAgent == "" {
+		zap.S().Debugf("[ContactStatusDetail] 필수 필드 누락으로 무시: EndpointName=%q, UserAgent=%q", endpoint, userAgent)
+		return
+	}
+
+	if status != "" && parseContactState(status) != ReachableStateAvailable {
+		zap.S().Debugf("[ContactStatusDetail] 비가용 Contact 무시: Endpoint=%s, Status=%q", endpoint, status)
+		return
+	}
+
+	ip := extractSipIPv4(msg["URI"])
+	if ip == "" && msg["ViaAddress"] != "" {
+		ip = extractIPFromHostPort(msg["ViaAddress"])
+	}
+
+	reachKey := fmt.Sprintf("asterisk:exten:%s:reachability", endpoint)
+
+	s.redisWriteMu.Lock()
+	cmd := updateContactScript.Run(ctx, s.redis, []string{reachKey}, userAgent, ip)
+	changed, curState, finalIP, err := parseContactUpdateScriptResult(cmd)
+	s.redisWriteMu.Unlock()
+	if err != nil {
+		zap.S().Errorf("[Redis] ContactStatusDetail 업데이트 실패 (Exten: %s): %v", endpoint, err)
+		return
+	}
+
+	if !changed {
+		zap.S().Debugf("[ContactStatusDetail] 변경 사항 없음: %s (IP=%s, UA=%s)", endpoint, finalIP, userAgent)
+		return
+	}
+
+	zap.S().Infof("[ContactStatusDetail] UserAgent 갱신: %s (State=%s, IP=%s, UA=%s)", endpoint, curState, finalIP, userAgent)
+
+	event := ReachableStateChangeEvent{
+		EventType: "ReachableState",
+		Exten:     endpoint,
+		State:     curState,
+		IPAddress: finalIP,
+		UserAgent: userAgent,
+		Timestamp: s.now().Local().Format(time.RFC3339),
+	}
+
+	s.publishEvent(ctx, "asterisk:reachable_state", "ReachableState", event)
 }
 
 // handlerContactList Contact 정보 이벤트를 버퍼에 수집합니다.
@@ -784,38 +957,48 @@ func (s *SyncService) handlerContactList(ctx context.Context, msg ami.Message) {
 	userAgent := msg["UserAgent"]
 	viaAddr := msg["ViaAddr"]
 	uri := msg["Uri"]
+	status := msg["Status"]
 
-	if endpoint == "" || userAgent == "" {
-		zap.S().Debugf("[ContactList] 필수 필드 누락으로 무시: Endpoint=%q, UserAgent=%q", endpoint, userAgent)
-		return
+	ip := extractSipIPv4(uri)
+	if ip == "" && viaAddr != "" {
+		ip = extractIPFromHostPort(viaAddr)
 	}
 
-	ip := viaAddr
-	if ip == "" && uri != "" {
-		ip = extractSipIPv4(uri)
-	}
+	isAvailable := status == "" || parseContactState(status) == ReachableStateAvailable
 
 	s.contactMu.Lock()
-	s.contactBuffer[endpoint] = ContactItem{
-		Endpoint:  endpoint,
-		UserAgent: userAgent,
-		IPAddress: ip,
+	s.contactReceived++
+	if endpoint != "" && userAgent != "" && isAvailable {
+		s.contactBuffer[endpoint] = ContactItem{
+			Endpoint:  endpoint,
+			UserAgent: userAgent,
+			IPAddress: ip,
+		}
 	}
-	bufLen, expected := len(s.contactBuffer), s.contactExpected
+
+	received, bufLen, expected := s.contactReceived, len(s.contactBuffer), s.contactExpected
 
 	var shouldFlush bool
-	if s.contactExpected > 0 && len(s.contactBuffer) >= s.contactExpected {
+	if s.contactExpected > 0 && s.contactReceived >= s.contactExpected {
 		shouldFlush = true
 	} else if s.contactBufferTimer == nil {
 		// 첫 데이터 수신 시 5초 타임아웃 타이머 시작 (이벤트 누락 대비)
-		s.contactBufferTimer = time.AfterFunc(5*time.Second, func() {
+		s.contactBufferTimer = time.AfterFunc(contactListTimeout, func() {
 			zap.S().Warn("[SyncService] ContactList 타임아웃(5초). 수신된 Contact까지만 업데이트합니다.")
 			s.flushContactBuffer(ctx)
 		})
 	}
+
 	s.contactMu.Unlock()
 
-	zap.S().Debugf("[ContactList] 버퍼 저장: %s -> IP=%s, UA=%s (버퍼: %d, 예상: %d)", endpoint, ip, userAgent, bufLen, expected)
+	switch {
+	case endpoint == "" || userAgent == "":
+		zap.S().Debugf("[ContactList] 필수 필드 누락으로 버퍼 저장 생략: Endpoint=%q, UserAgent=%q (수신: %d, 예상: %d)", endpoint, userAgent, received, expected)
+	case !isAvailable:
+		zap.S().Debugf("[ContactList] 비가용 Contact 무시: Endpoint=%s, Status=%q (수신: %d, 예상: %d)", endpoint, status, received, expected)
+	default:
+		zap.S().Debugf("[ContactList] 버퍼 저장: %s -> IP=%s, UA=%s (버퍼: %d, 수신: %d, 예상: %d)", endpoint, ip, userAgent, bufLen, received, expected)
+	}
 
 	if shouldFlush {
 		s.flushContactBuffer(ctx)
@@ -835,24 +1018,24 @@ func (s *SyncService) handlerContactListComplete(ctx context.Context, msg ami.Me
 
 	s.contactMu.Lock()
 	s.contactExpected = listItems
-	shouldFlush := len(s.contactBuffer) >= s.contactExpected
-	currentCount := len(s.contactBuffer)
+	shouldFlush := s.contactReceived >= s.contactExpected
+	currentCount := s.contactReceived
 	s.contactMu.Unlock()
 
 	if shouldFlush {
 		s.flushContactBuffer(ctx)
 	} else {
-		zap.S().Debugf("[ContactListComplete] 추가 Contact 대기 중 (예상: %d, 현재: %d)", listItems, currentCount)
+		zap.S().Debugf("[ContactListComplete] 추가 Contact 대기 중 (예상: %d, 수신: %d)", listItems, currentCount)
 	}
 }
 
-// flushContactBuffer 수집된 Contact 목록을 Pipeline으로 Redis에 일괄 업데이트합니다.
+// flushContactBuffer 수집된 Contact 목록을 Pipeline으로 Redis에 일괄 업데이트하고 변경된 내선만 이벤트를 발행합니다.
 func (s *SyncService) flushContactBuffer(ctx context.Context) {
 	s.contactMu.Lock()
-
 	buffer := s.contactBuffer
 	s.contactBuffer = make(map[string]ContactItem)
 	s.contactExpected = 0
+	s.contactReceived = 0
 
 	if s.contactBufferTimer != nil {
 		s.contactBufferTimer.Stop()
@@ -861,8 +1044,20 @@ func (s *SyncService) flushContactBuffer(ctx context.Context) {
 
 	s.contactMu.Unlock()
 
-	if len(buffer) == 0 {
-		zap.S().Debug("[SyncService] Contact 버퍼가 비어 있어 업데이트를 건너뜁니다.")
+	s.bufferMu.Lock()
+	s.contactsRequested = false
+	resyncNeeded := s.contactsResyncNeeded
+	s.contactsResyncNeeded = false
+	s.bufferMu.Unlock()
+
+	defer func() {
+		if resyncNeeded && ctx.Err() == nil {
+			go s.requestContacts(ctx)
+		}
+	}()
+
+	if len(buffer) == 0 || ctx.Err() != nil {
+		zap.S().Debug("[SyncService] Contact 버퍼가 비어 있거나 컨텍스트가 종료되어 업데이트를 건너뜁니다.")
 		return
 	}
 
@@ -879,25 +1074,79 @@ func (s *SyncService) flushContactBuffer(ctx context.Context) {
 		return
 	}
 
+	type pendingContactUpdate struct {
+		item ContactItem
+		cmd  *goredis.Cmd
+	}
+
+	nowKST := s.now().Local().Format(time.RFC3339)
+	updatedCount := 0
+
 	const batchSize = 500
 	for i := 0; i < len(contacts); i += batchSize {
 		end := i + batchSize
 		if end > len(contacts) {
 			end = len(contacts)
 		}
+
 		chunk := contacts[i:end]
 
+		s.redisWriteMu.Lock()
 		pipe := s.redis.Pipeline()
+		pending := make([]pendingContactUpdate, 0, len(chunk))
 		for _, item := range chunk {
 			reachKey := fmt.Sprintf("asterisk:exten:%s:reachability", item.Endpoint)
-			updateContactScript.EvalSha(ctx, pipe, []string{reachKey}, item.UserAgent, item.IPAddress)
+			cmd := updateContactScript.EvalSha(ctx, pipe, []string{reachKey}, item.UserAgent, item.IPAddress)
+			pending = append(pending, pendingContactUpdate{
+				item: item,
+				cmd:  cmd,
+			})
 		}
-		if _, err := pipe.Exec(ctx); err != nil {
-			zap.S().Errorf("[Redis] ContactList Pipeline 업데이트 실패: %v", err)
+
+		_, execErr := pipe.Exec(ctx)
+		s.redisWriteMu.Unlock()
+		if execErr != nil {
+			zap.S().Errorf("[Redis] ContactList Pipeline 업데이트 실패: %v", execErr)
+			continue
+		}
+
+		pubPipe := s.redis.Pipeline()
+		pubCount := 0
+
+		for _, entry := range pending {
+			changed, curState, finalIP, err := parseContactUpdateScriptResult(entry.cmd)
+			if err != nil {
+				zap.S().Errorf("[Redis] Contact 업데이트 스크립트 결과 파싱 실패 (Exten: %s): %v", entry.item.Endpoint, err)
+				continue
+			}
+
+			if !changed {
+				continue
+			}
+
+			updatedCount++
+			reachEvent := ReachableStateChangeEvent{
+				EventType: "ReachableState",
+				Exten:     entry.item.Endpoint,
+				State:     curState,
+				IPAddress: finalIP,
+				UserAgent: entry.item.UserAgent,
+				Timestamp: nowKST,
+			}
+			if reachPayload, err := json.Marshal(reachEvent); err == nil {
+				pubPipe.Publish(ctx, "asterisk:reachable_state", reachPayload)
+				pubCount++
+			}
+		}
+
+		if pubCount > 0 {
+			if _, err := pubPipe.Exec(ctx); err != nil {
+				zap.S().Errorf("[Redis] Contact 변경 이벤트 Pipeline 발행 실패: %v", err)
+			}
 		}
 	}
 
-	zap.S().Infof("[ContactList] Contact %d개의 UserAgent를 업데이트했습니다.", len(contacts))
+	zap.S().Infof("[ContactList] Contact %d건 확인 완료 (변경: %d건)", len(contacts), updatedCount)
 }
 
 // handlerContactStateChange 장치 네트워크 상태 변화(ContactStatus) 이벤트를 처리합니다.
@@ -920,37 +1169,68 @@ func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Mes
 	// ContactStatus 문자열을 표준 ReachableState 변환
 	reachableState := parseContactState(state)
 
-	// 기존 Redis에 저장된 user_agent 확인
-	prevUA, _ := s.redis.HGet(ctx, fmt.Sprintf("asterisk:exten:%s:reachability", device), "user_agent").Result()
-
 	zap.S().Debugf("[ContactState] 상태 매핑: %s ContactStatus=%s -> Reachable=%s", device, state, reachableState)
-	zap.S().Infof("[ContactState] %s : %s(%s, UA: %s)", device, state, ipv4, prevUA)
 
-	// Reachability 상태 저장 및 이벤트 발행
-	s.updateReachableState(ctx, device, reachableState, ipv4, prevUA)
+	// Reachability 상태 원자적 저장(기존 user_agent 보존) 및 이벤트 발행
+	curUA := s.updateReachableState(ctx, device, reachableState, ipv4)
+	zap.S().Infof("[ContactState] %s : %s(%s, UA: %s)", device, state, ipv4, curUA)
 
-	// 단말이 Reachable 상태인데 기존 Redis에 UserAgent가 없는 경우 (신규 등록 단말) 조회를 트리거
-	if reachableState == ReachableStateAvailable && prevUA == "" {
-		s.triggerDebouncedContactSync(ctx)
+	// 단말이 가용 상태(Reachable/Updated/Created/NonQualified)로 갱신된 경우
+	// 신규 등록 또는 단말 교체로 UserAgent가 변경되었을 수 있으므로 Contact 조회를 예약합니다.
+	if reachableState == ReachableStateAvailable {
+		s.triggerDebouncedContactSync(ctx, device)
 	}
 }
 
-// triggerDebouncedContactSync 신규 등록 단말 발생 시 1초 Debounce 후 Contact 조회를 실행합니다.
-func (s *SyncService) triggerDebouncedContactSync(ctx context.Context) {
+// triggerDebouncedContactSync 단말 등록/갱신 발생 시 1초 고정 윈도우로 내선을 수집한 뒤 Contact 조회를 실행합니다.
+func (s *SyncService) triggerDebouncedContactSync(ctx context.Context, exten string) {
+	if exten == "" {
+		return
+	}
+
 	s.bufferMu.Lock()
 	defer s.bufferMu.Unlock()
 
-	if s.contactSyncTimer != nil {
-		s.contactSyncTimer.Stop()
+	if s.pendingContactEndpoints == nil {
+		s.pendingContactEndpoints = make(map[string]struct{})
 	}
 
-	s.contactSyncTimer = time.AfterFunc(1*time.Second, func() {
-		zap.S().Info("[SyncService] UserAgent가 없는 신규 단말을 발견했습니다. Contact 목록(PJSIPShowContacts)을 요청합니다.")
-		s.bufferMu.Lock()
-		s.contactsRequested = false
-		s.bufferMu.Unlock()
-		s.requestContacts(ctx)
+	s.pendingContactEndpoints[exten] = struct{}{}
+
+	if s.contactSyncTimer != nil {
+		return
+	}
+
+	s.contactSyncTimer = time.AfterFunc(contactSyncCoalesceDelay, func() {
+		s.flushPendingContactSync(ctx)
 	})
+}
+
+// flushPendingContactSync 수집된 내선 수에 따라 단건(PJSIPShowEndpoint) 또는 전체(PJSIPShowContacts) Contact 조회를 실행합니다.
+func (s *SyncService) flushPendingContactSync(ctx context.Context) {
+	s.bufferMu.Lock()
+	pending := s.pendingContactEndpoints
+	s.pendingContactEndpoints = make(map[string]struct{})
+	s.contactSyncTimer = nil
+	s.bufferMu.Unlock()
+
+	if len(pending) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	if len(pending) > contactSyncBatchThreshold {
+		zap.S().Infof("[SyncService] 다수 단말(%d개)의 Contact 갱신이 감지되어 전체 Contact 목록(PJSIPShowContacts)을 요청합니다.", len(pending))
+		s.requestContacts(ctx)
+		return
+	}
+
+	for exten := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.requestEndpointDetail(ctx, exten)
+	}
 }
 
 // handlerDeviceStateChange Asterisk 집계 단말 상태(DeviceStateChange) 이벤트를 처리합니다.
@@ -1575,38 +1855,52 @@ func parseDeviceStateScriptResult(cmd *goredis.Cmd) (bool, string, string, strin
 	return changedVal == 1, classStr, numStr, nameStr, nil
 }
 
-// updateReachableState Redis에 네트워크 상태를 저장하고 이벤트를 Pipeline(1 RTT)으로 발행합니다.
-func (s *SyncService) updateReachableState(ctx context.Context,
-	exten string, state ReachableState, ipaddr string, userAgent string) {
+func parseContactUpdateScriptResult(cmd *goredis.Cmd) (bool, string, string, error) {
+	res, err := cmd.Result()
+	if err != nil {
+		return false, "", "", err
+	}
+
+	arr, ok := res.([]any)
+	if !ok || len(arr) < 3 {
+		return false, "", "", fmt.Errorf("예상하지 못한 Lua 반환 형식: %T", res)
+	}
+
+	changedVal, ok := arr[0].(int64)
+	if !ok {
+		return false, "", "", fmt.Errorf("예상하지 못한 changed 타입: %T", arr[0])
+	}
+
+	stateStr, _ := arr[1].(string)
+	ipStr, _ := arr[2].(string)
+
+	return changedVal == 1, stateStr, ipStr, nil
+}
+
+// updateReachableState Redis에 네트워크 상태를 원자적으로 저장(기존 user_agent 보존)하고 이벤트를 발행합니다.
+func (s *SyncService) updateReachableState(ctx context.Context, exten string, state ReachableState, ipaddr string) string {
 	key := fmt.Sprintf("asterisk:exten:%s:reachability", exten)
+
+	s.redisWriteMu.Lock()
+	curUA, err := updateReachablePreserveUAScript.Run(ctx, s.redis, []string{key}, string(state), ipaddr).Text()
+	s.redisWriteMu.Unlock()
+	if err != nil {
+		zap.S().Errorf("[Redis] ReachableState 저장 실패 (Exten: %s, State: %s): %v", exten, state, err)
+		return ""
+	}
+
 	event := ReachableStateChangeEvent{
 		EventType: "ReachableState",
 		Exten:     exten,
 		State:     string(state),
 		IPAddress: ipaddr,
-		UserAgent: userAgent,
+		UserAgent: curUA,
 		Timestamp: s.now().Local().Format(time.RFC3339),
 	}
 
-	s.redisWriteMu.Lock()
-	pipe := s.redis.Pipeline()
-	pipe.HSet(ctx, key,
-		"state", string(state),
-		"ip_address", ipaddr,
-		"user_agent", userAgent)
+	s.publishEvent(ctx, "asterisk:reachable_state", "ReachableState", event)
 
-	if payload, err := json.Marshal(event); err != nil {
-		zap.S().Errorf("[Redis] ReachableState 이벤트 직렬화 실패: %v", err)
-	} else {
-		pipe.Publish(ctx, "asterisk:reachable_state", payload)
-	}
-
-	_, err := pipe.Exec(ctx)
-	s.redisWriteMu.Unlock()
-
-	if err != nil {
-		zap.S().Errorf("[Redis] ReachableState 저장/발행 실패 (Exten: %s, State: %s): %v", exten, state, err)
-	}
+	return curUA
 }
 
 // publishEvent 이벤트를 직렬화하여 지정된 채널에 발행합니다.
@@ -1668,6 +1962,25 @@ func extractSipIPv4(s string) string {
 	}
 
 	return matches[1]
+}
+
+// extractIPFromHostPort는 "IP:Port" 또는 "IP" 문자열에서 유효한 IP 주소만 추출합니다.
+func extractIPFromHostPort(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+
+	if net.ParseIP(host) == nil {
+		return ""
+	}
+
+	return host
 }
 
 // extractExtenFromChannel PJSIP 채널 문자열(예: PJSIP/3000-000000e6)에서 엔드포인트(내선) 이름을 추출합니다.
