@@ -90,6 +90,36 @@ end
 return 0
 `)
 
+// syncDeviceStateOnContactScript 는 ContactStatus 수신 시 조건부로 DeviceState를 갱신하는 Lua 스크립트입니다.
+// - 목표 상태가 Idle인 경우: 키/필드가 없거나 현재 상태가 Unavailable/Unknown일 때만 Idle로 복구합니다.
+// - 목표 상태가 Unavailable인 경우: 현재 상태가 Unavailable이 아닐 때만 Unavailable로 전환합니다.
+// 실제로 상태가 변경된 경우 1, 변경되지 않은 경우 0을 반환합니다.
+var syncDeviceStateOnContactScript = goredis.NewScript(`
+local cur = redis.call('HGET', KEYS[1], 'state')
+if ARGV[1] == 'Idle' then
+    if (not cur) or cur == '' or cur == 'Unavailable' or cur == 'Unknown' then
+        redis.call('HSET', KEYS[1],
+            'state', 'Idle',
+            'call_class', 'Normal',
+            'connected_line_num', '',
+            'connected_line_name', '')
+        return 1
+    end
+    return 0
+elseif ARGV[1] == 'Unavailable' then
+    if cur ~= 'Unavailable' then
+        redis.call('HSET', KEYS[1],
+            'state', 'Unavailable',
+            'call_class', 'Normal',
+            'connected_line_num', '',
+            'connected_line_name', '')
+        return 1
+    end
+    return 0
+end
+return 0
+`)
+
 // EndpointData 는 Redis 업데이트 전 버퍼링을 위한 데이터 구조입니다.
 type EndpointData struct {
 	DeviceState    DeviceState
@@ -657,7 +687,6 @@ func (s *SyncService) flushContactBuffer(ctx context.Context) {
 
 // handlerContactStateChange 장치 상태 변화(ContactStatus)의 이벤트를 처리합니다.
 func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Message) {
-
 	device := msg["EndpointName"]
 	state := msg["ContactStatus"]
 	uri := msg["URI"]
@@ -673,21 +702,19 @@ func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Mes
 	// ContactStatus 문자열을 표준 ReachableState 변환
 	reachableState := parseContactState(state)
 
-	// ReachableState의 상태 값이 'ReachableStateUnavailable'이면 DeviceState을 'DeviceStateUnavailable'로 설정
-	deviceState := DeviceStateIdle
-	if reachableState == ReachableStateUnavailable {
-		deviceState = DeviceStateUnavailable
-	}
-
-	zap.S().Debugf("[ContactState] 상태 매핑: %s ContactStatus=%s -> Reachable=%s, DeviceState=%s", device, state, reachableState, deviceState)
-
 	// 기존 Redis에 저장된 user_agent 확인
 	prevUA, _ := s.redis.HGet(ctx, fmt.Sprintf("asterisk:exten:%s:reachability", device), "user_agent").Result()
 
+	zap.S().Debugf("[ContactState] 상태 매핑: %s ContactStatus=%s -> Reachable=%s", device, state, reachableState)
 	zap.S().Infof("[ContactState] %s : %s(%s, UA: %s)", device, state, ipv4, prevUA)
 
-	// Redis 상태 저장 및 이벤트 발행을 Pipeline으로 일괄(1회 RTT) 처리
-	s.saveEndpointStateAndPublish(ctx, device, deviceState, reachableState, ipv4, prevUA)
+	// Reachability 상태 저장 및 이벤트 발행
+	s.updateReachableState(ctx, device, reachableState, ipv4, prevUA)
+
+	// DeviceState는 Unavailable 진입/복귀 시에만 조건부로 갱신 및 발행
+	if targetState, ok := contactTargetDeviceState(reachableState); ok {
+		s.syncDeviceStateOnContact(ctx, device, targetState)
+	}
 
 	// 단말이 Reachable 상태인데 기존 Redis에 UserAgent가 없는 경우 (신규 등록 단말) 조회를 트리거
 	if reachableState == ReachableStateAvailable && prevUA == "" {
@@ -695,60 +722,46 @@ func (s *SyncService) handlerContactStateChange(ctx context.Context, msg ami.Mes
 	}
 }
 
-// saveEndpointStateAndPublish 단말의 DeviceState와 ReachableState를 Pipeline으로 한 번에 저장 및 발행합니다.
-func (s *SyncService) saveEndpointStateAndPublish(ctx context.Context, exten string,
-	devState DeviceState, reachState ReachableState, ipaddr string, userAgent string) {
+// contactTargetDeviceState 는 ReachableState에 따라 조건부로 반영할 목표 DeviceState를 반환합니다.
+// Unknown 등 DeviceState를 변경하지 않아야 하는 상태는 ok=false를 반환합니다.
+func contactTargetDeviceState(reachState ReachableState) (DeviceState, bool) {
+	switch reachState {
+	case ReachableStateAvailable:
+		return DeviceStateIdle, true
+	case ReachableStateUnavailable:
+		return DeviceStateUnavailable, true
+	default:
+		return "", false
+	}
+}
 
-	nowKST := time.Now().Local().Format(time.RFC3339)
-	callClass := "Normal"
-
-	pipe := s.redis.Pipeline()
-
-	// DeviceState HSet
+// syncDeviceStateOnContact ContactStatus 변화에 따라 DeviceState를 조건부로 갱신하고,
+// 실제로 상태가 변경된 경우에만 DeviceState 이벤트를 발행합니다.
+func (s *SyncService) syncDeviceStateOnContact(ctx context.Context, exten string, targetState DeviceState) {
 	devKey := fmt.Sprintf("asterisk:exten:%s:device_state", exten)
-	pipe.HSet(ctx, devKey,
-		"state", string(devState),
-		"call_class", callClass,
-		"connected_line_num", "",
-		"connected_line_name", "")
 
-	// DeviceState Pub/Sub
-	devEvent := DeviceStateChangeEvent{
+	changed, err := syncDeviceStateOnContactScript.Run(ctx, s.redis, []string{devKey}, string(targetState)).Int()
+	if err != nil {
+		zap.S().Errorf("[Redis] ContactStatus 기반 DeviceState 조건부 갱신 실패 (Exten: %s, Target: %s): %v", exten, targetState, err)
+		return
+	}
+
+	if changed == 0 {
+		zap.S().Debugf("[ContactState] DeviceState 유지 (변경 조건 미충족): Exten=%s, Target=%s", exten, targetState)
+		return
+	}
+
+	event := DeviceStateChangeEvent{
 		EventType:         "DeviceState",
-		CallClass:         callClass,
+		CallClass:         "Normal",
 		Exten:             exten,
-		State:             string(devState),
+		State:             string(targetState),
 		ConnectedLineNum:  "",
 		ConnectedLineName: "",
-		Timestamp:         nowKST,
-	}
-	if devPayload, err := json.Marshal(devEvent); err == nil {
-		pipe.Publish(ctx, "asterisk:device_state", devPayload)
+		Timestamp:         time.Now().Local().Format(time.RFC3339),
 	}
 
-	// Reachability HSet
-	reachKey := fmt.Sprintf("asterisk:exten:%s:reachability", exten)
-	pipe.HSet(ctx, reachKey,
-		"state", string(reachState),
-		"ip_address", ipaddr,
-		"user_agent", userAgent)
-
-	// Reachability Pub/Sub
-	reachEvent := ReachableStateChangeEvent{
-		EventType: "ReachableState",
-		Exten:     exten,
-		State:     string(reachState),
-		IPAddress: ipaddr,
-		UserAgent: userAgent,
-		Timestamp: nowKST,
-	}
-	if reachPayload, err := json.Marshal(reachEvent); err == nil {
-		pipe.Publish(ctx, "asterisk:reachable_state", reachPayload)
-	}
-
-	if _, err := pipe.Exec(ctx); err != nil {
-		zap.S().Errorf("[Redis] 단말 상태 Pipeline 저장 실패 (Exten: %s): %v", exten, err)
-	}
+	s.publishEvent(ctx, "asterisk:device_state", "DeviceState", event)
 }
 
 // triggerDebouncedContactSync 신규 등록 단말 발생 시 1초 Debounce 후 Contact 조회를 실행합니다.
@@ -859,23 +872,10 @@ func (s *SyncService) updateDeviceState(ctx context.Context, exten string,
 	s.publishEvent(ctx, "asterisk:device_state", "DeviceState", event)
 }
 
-// updateReachableState Redis에 네트워크 상태를 저장합니다.
+// updateReachableState Redis에 네트워크 상태를 저장하고 이벤트를 Pipeline(1 RTT)으로 발행합니다.
 func (s *SyncService) updateReachableState(ctx context.Context,
 	exten string, state ReachableState, ipaddr string, userAgent string) {
-
-	// [Redis HASH 설정]
 	key := fmt.Sprintf("asterisk:exten:%s:reachability", exten)
-	err := s.redis.HSet(ctx, key,
-		"state", string(state),
-		"ip_address", ipaddr,
-		"user_agent", userAgent).Err()
-
-	if err != nil {
-		zap.S().Errorf("[Redis] ReachableState 저장 실패 (Exten: %s, State: %s): %v", exten, state, err)
-		return
-	}
-
-	// [상태 변경 이벤트 발행 (Pub/Sub)]
 	event := ReachableStateChangeEvent{
 		EventType: "ReachableState",
 		Exten:     exten,
@@ -885,7 +885,21 @@ func (s *SyncService) updateReachableState(ctx context.Context,
 		Timestamp: time.Now().Local().Format(time.RFC3339),
 	}
 
-	s.publishEvent(ctx, "asterisk:reachable_state", "ReachableState", event)
+	pipe := s.redis.Pipeline()
+	pipe.HSet(ctx, key,
+		"state", string(state),
+		"ip_address", ipaddr,
+		"user_agent", userAgent)
+
+	if payload, err := json.Marshal(event); err != nil {
+		zap.S().Errorf("[Redis] ReachableState 이벤트 직렬화 실패: %v", err)
+	} else {
+		pipe.Publish(ctx, "asterisk:reachable_state", payload)
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		zap.S().Errorf("[Redis] ReachableState 저장/발행 실패 (Exten: %s, State: %s): %v", exten, state, err)
+	}
 }
 
 // publishEvent 이벤트를 직렬화하여 지정된 채널에 발행합니다.
@@ -928,7 +942,7 @@ func parseDeviceState(state string) DeviceState {
 // parseContactState ContactStatus 문자열을 표준 ReachableState 변환합니다.
 func parseContactState(state string) ReachableState {
 	switch state {
-	case "Reachable", "Updated":
+	case "Reachable", "Updated", "Created", "NonQualified":
 		return ReachableStateAvailable
 	case "Unreachable", "Removed":
 		return ReachableStateUnavailable
