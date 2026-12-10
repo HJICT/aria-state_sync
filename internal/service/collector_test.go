@@ -387,3 +387,117 @@ func TestCollector_ConcurrentEventsRace(t *testing.T) {
 		t.Fatalf("결과 %d개, 종료 %d회", len(res.Items), h.count())
 	}
 }
+
+func TestCollector_IdleDoesNotCountResponseWait(t *testing.T) {
+	// 응답이 idle에 가깝게 늦어도(첫 이벤트는 시작 후 idle 초과) 빈 회차로 종료되면 안 됩니다.
+	// 실제 sleep에 의존하므로 CI 지연에도 견디도록 여유(idle/2 = 200ms)를 둡니다.
+	idle := 400 * time.Millisecond
+	h := newCollectorHarness(idle, 5*time.Second)
+
+	err := h.c.begin(func(onID func(string)) error {
+		onID("A")
+		time.Sleep(idle * 9 / 10) // 응답 대기
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(idle / 2) // 시작 후 idle을 넘긴 시점에 첫 이벤트 도착
+	h.c.add("A", "1001", "x", true)
+
+	if _, _, err := h.c.complete("A", "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := h.wait(t); !res.Complete || len(res.Items) != 1 {
+		t.Fatalf("결과 = %+v, want 완전 1개", res)
+	}
+}
+
+func TestCollector_NoEventsAfterResponseTimesOutIncomplete(t *testing.T) {
+	h := newCollectorHarness(40*time.Millisecond, 5*time.Second)
+	h.start(t, "A")
+
+	if res := h.wait(t); res.Complete || len(res.Items) != 0 {
+		t.Fatalf("결과 = %+v, want 빈 불완전", res)
+	}
+}
+
+func TestCollector_SendErrorAfterRoundCompletedIsNotFailure(t *testing.T) {
+	h := newCollectorHarness(time.Second, 5*time.Second)
+
+	err := h.c.begin(func(onID func(string)) error {
+		onID("A")
+		h.c.add("A", "1001", "x", true)
+
+		if _, _, err := h.c.complete("A", "1"); err != nil {
+			t.Fatal(err)
+		}
+
+		return errors.New("late response error") // 이벤트가 응답보다 먼저 처리되어 회차가 이미 종료됨
+	})
+	if err != nil {
+		t.Fatalf("이미 정상 종료된 회차의 늦은 응답 오류는 실패로 반환되면 안 됩니다: %v", err)
+	}
+
+	if res := h.wait(t); !res.Complete || len(res.Items) != 1 {
+		t.Fatalf("결과 = %+v, want 완전 1개", res)
+	}
+}
+
+func TestCollector_SendErrorOfDiscardedRoundIsReturned(t *testing.T) {
+	h := newCollectorHarness(time.Second, 5*time.Second)
+	sendErr := errors.New("send failed")
+
+	err := h.c.begin(func(onID func(string)) error {
+		onID("A")
+		// 새 회차가 시작되어 이 회차는 폐기됩니다.
+		if e := h.c.begin(func(onID func(string)) error { onID("B"); return nil }); e != nil {
+			t.Fatal(e)
+		}
+
+		return sendErr
+	})
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("폐기된 회차의 전송 오류가 삼켜졌습니다: %v", err)
+	}
+}
+
+func TestCollector_SendWithoutActionIDIsError(t *testing.T) {
+	h := newCollectorHarness(time.Second, 5*time.Second)
+
+	err := h.c.begin(func(func(string)) error { return nil })
+	if !errors.Is(err, errNoActionID) {
+		t.Fatalf("err = %v, want errNoActionID", err)
+	}
+
+	// 폐기되었으므로 다음 회차를 정상적으로 시작할 수 있어야 합니다.
+	h.start(t, "B")
+	h.c.add("B", "1001", "x", true)
+
+	if _, _, err := h.c.complete("B", "1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := h.wait(t); !res.Complete {
+		t.Fatalf("결과 = %+v, want 완전", res)
+	}
+}
+
+func TestCollector_StartedAtUsesInjectedClock(t *testing.T) {
+	h := newCollectorHarness(time.Second, 5*time.Second)
+	fixed := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	h.c.now = func() time.Time { return fixed }
+
+	h.start(t, "A")
+
+	if _, _, err := h.c.complete("A", "0"); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := h.wait(t); !res.StartedAt.Equal(fixed) {
+		t.Fatalf("StartedAt = %v, want %v", res.StartedAt, fixed)
+	}
+}

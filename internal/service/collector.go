@@ -5,7 +5,12 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 )
+
+// errNoActionID 는 send가 onActionID를 호출하지 않고 성공을 반환했을 때의 오류입니다.
+var errNoActionID = errors.New("요청이 ActionID 없이 전송되었습니다")
 
 // collectResult 는 한 회차의 수집 결과입니다.
 type collectResult[T any] struct {
@@ -17,6 +22,8 @@ type collectResult[T any] struct {
 	// Complete 는 Complete 이벤트의 ListItems 만큼 이벤트를 모두 수신했는지 여부입니다.
 	// 타임아웃이나 ListItems 해석 실패로 끝난 회차는 false이며, 이때는 삭제 정리를 해서는 안 됩니다.
 	Complete bool
+	// StartedAt 는 이 회차의 요청이 전송된 시각입니다. listCollector.now(서비스와 같은 시계)로 기록됩니다. 늦게 도착한 결과가 더 새로운 시도보다 오래된 것인지 판별하는 데 사용합니다.
+	StartedAt time.Time
 }
 
 // collectRound 는 목록형 AMI 액션 1회분의 수집 상태입니다. 포인터 자체가 회차의 식별자입니다.
@@ -28,10 +35,12 @@ type collectRound[T any] struct {
 	expected  int
 	hasExpect bool // Complete 이벤트로 expected가 확정되었는지 여부. expected가 0인 빈 목록과 구분하기 위함입니다.
 
-	startedAt time.Time
-	lastEvent time.Time
-	timer     *time.Timer
-	done      bool
+	startedAt   time.Time
+	requestedAt time.Time // 결과의 StartedAt. 서비스 시계(c.now)로 기록해 tracker의 시각과 비교할 수 있게 합니다.
+	lastEvent   time.Time
+	timer       *time.Timer
+	done        bool // 종료 또는 폐기되어 더 이상 이벤트를 받지 않는 상태입니다.
+	finished    bool // finishLocked로 정상 종료되어 결과가 전달된 회차입니다. 폐기(discardLocked)와 구분합니다.
 }
 
 // listCollector 는 PJSIPShowEndpoints/PJSIPShowContacts 같은 목록형 액션의 이벤트를 회차 단위로 수집합니다.
@@ -47,13 +56,14 @@ type listCollector[T any] struct {
 	idle        time.Duration
 	maxDuration time.Duration
 	onDone      func(collectResult[T])
+	now         func() time.Time // collectResult.StartedAt 기록용 시계. 기본값은 time.Now이며, 내부 idle/상한 판정은 실제 시계를 씁니다.
 
 	mu  sync.Mutex
 	cur *collectRound[T]
 }
 
 func newListCollector[T any](idle, maxDuration time.Duration, onDone func(collectResult[T])) *listCollector[T] {
-	return &listCollector[T]{idle: idle, maxDuration: maxDuration, onDone: onDone}
+	return &listCollector[T]{idle: idle, maxDuration: maxDuration, onDone: onDone, now: time.Now}
 }
 
 // begin 새 회차를 시작하고 send로 요청을 전송합니다. 이전 회차는 결과 없이 폐기됩니다.
@@ -81,20 +91,47 @@ func (c *listCollector[T]) begin(send func(onActionID func(actionID string)) err
 			return
 		}
 
+		// idle 타이머는 여기서 시작하지 않습니다. 응답 대기 시간(최대 amiActionTimeout)이 idle에 포함되면
+		// 응답이 늦을 때 첫 이벤트가 오기 전에 빈 회차로 종료되기 때문입니다.
 		r.id = actionID
 		r.startedAt = time.Now()
+		r.requestedAt = c.now()
 		r.lastEvent = r.startedAt
-		r.timer = time.AfterFunc(c.idle, func() { c.onTimer(r) })
 	})
 	if err != nil {
 		c.mu.Lock()
+		completed := r.finished
+
 		if c.cur == r {
 			c.discardLocked()
 		}
 		c.mu.Unlock()
 
+		// 응답 오류가 이벤트 처리보다 늦게 도착했더라도 회차가 이미 정상 종료(폐기가 아닌 finished)되어 반영되었다면 실패로 보지 않습니다.
+		if completed {
+			zap.S().Debugf("[Collector] 회차가 이미 정상 종료된 뒤 도착한 요청 오류를 무시합니다: %v", err)
+			return nil
+		}
+
 		return err
 	}
+
+	// 응답을 받은 뒤부터 idle을 측정합니다. 응답 대기 자체는 send의 타임아웃이 제한하며, 실패하면 위에서 회차가 폐기됩니다.
+	// 응답보다 이벤트가 먼저 처리되어 이미 종료되었거나 폐기된 회차는 타이머를 만들지 않습니다.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.cur != r || r.done {
+		return nil
+	}
+
+	// send가 ActionID를 알리지 않고 성공하면 어떤 이벤트도 이 회차와 매칭되지 않고 타이머도 없어 영원히 끝나지 않습니다.
+	if r.id == "" {
+		c.discardLocked()
+		return errNoActionID
+	}
+
+	r.timer = time.AfterFunc(c.idle, func() { c.onTimer(r) })
 
 	return nil
 }
@@ -240,6 +277,7 @@ func (c *listCollector[T]) onTimer(r *collectRound[T]) {
 // finishLocked r을 종료 상태로 전환하고 결과를 반환합니다. mu를 잡은 상태에서 호출해야 하며, onDone은 락을 푼 뒤 호출해야 합니다.
 func (c *listCollector[T]) finishLocked(r *collectRound[T], complete bool) collectResult[T] {
 	r.done = true
+	r.finished = true
 
 	if r.timer != nil {
 		r.timer.Stop()
@@ -249,7 +287,7 @@ func (c *listCollector[T]) finishLocked(r *collectRound[T], complete bool) colle
 		c.cur = nil
 	}
 
-	return collectResult[T]{Items: r.items, Keys: r.keys, Complete: complete}
+	return collectResult[T]{Items: r.items, Keys: r.keys, Complete: complete, StartedAt: r.requestedAt}
 }
 
 // discardLocked 현재 회차를 결과 없이 폐기합니다. mu를 잡은 상태에서 호출해야 합니다.
@@ -266,4 +304,12 @@ func (c *listCollector[T]) discardLocked() {
 	}
 
 	c.cur = nil
+}
+
+// inProgress 진행 중인 회차가 있는지 반환합니다.
+func (c *listCollector[T]) inProgress() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.cur != nil
 }

@@ -15,15 +15,25 @@ import (
 type SyncService struct {
 	ami          *ami.AmiClient
 	syncInterval time.Duration
+	retryDelay   time.Duration // 동기화 실패 시 재시도 간격 (기본 syncRetryDelay)
 
-	flushMu   sync.Mutex // 단말 목록의 tracker/Redis 반영을 직렬화합니다.
-	endpoints *listCollector[EndpointData]
-	contacts  *contactSyncer
-	tracker   *stateTracker
-	store     *redisStore
+	flushMu      sync.Mutex // 단말 목록의 tracker/Redis 반영을 직렬화합니다.
+	endpoints    *listCollector[EndpointData]
+	contacts     *contactSyncer              // 이벤트 후 UserAgent 조회용 (대기 내선 + 이벤트 워커 전용 Contact 목록 수집기)
+	fullContacts *listCollector[ContactItem] // 전체 동기화 전용 Contact 목록 수집기. ActionID로 이벤트 워커의 회차와 구분됩니다.
+	tracker      *stateTracker
+	store        *redisStore
 
-	retryMu    sync.Mutex // 전체 동기화 재시도 타이머를 보호합니다.
-	retryTimer *time.Timer
+	// sendAction 목록형 AMI 액션을 ActionID와 함께 전송합니다. (AmiClient.ActionContextWithID, 테스트에서 대체)
+	sendAction func(ctx context.Context, action ami.Message, onActionID func(string)) (ami.Message, error)
+	// sendSimple 단건 AMI 액션을 전송합니다. (AmiClient.ActionContext, 테스트에서 대체)
+	sendSimple func(ctx context.Context, action ami.Message) (ami.Message, error)
+
+	fullSyncReq      chan struct{} // 즉시 전체 동기화 요청 (AMI 재접속)
+	contactSyncReq   chan struct{} // 단말 등록 이벤트 뒤 UserAgent 조회 요청 (대기 내선은 contacts.pendingEndpoints)
+	endpointsDone    chan bool     // 단말 목록 회차 반영 완료 알림 (완전 여부)
+	contactsDone     chan bool     // 이벤트 워커의 Contact 목록 회차 반영 완료 알림 (완전 여부)
+	fullContactsDone chan bool     // 전체 동기화의 Contact 목록 회차 반영 완료 알림 (완전 여부)
 
 	lifeMu  sync.Mutex         // ctx, cancel, stopped를 보호합니다.
 	ctx     context.Context    // Start에서 설정되는 서비스 컨텍스트. 타이머 콜백이 사용합니다.
@@ -43,11 +53,27 @@ func NewSyncService(ami *ami.AmiClient, redis *redis.RedisClient, syncInterval t
 	svc := &SyncService{
 		ami:          ami,
 		syncInterval: syncInterval,
+		retryDelay:   syncRetryDelay,
 		tracker:      newStateTracker(),
 		nowFunc:      time.Now,
+
+		fullSyncReq:      make(chan struct{}, 1),
+		contactSyncReq:   make(chan struct{}, 1),
+		endpointsDone:    make(chan bool, 1),
+		contactsDone:     make(chan bool, 1),
+		fullContactsDone: make(chan bool, 1),
+	}
+	if ami != nil {
+		svc.sendAction = ami.ActionContextWithID
+		svc.sendSimple = ami.ActionContext
 	}
 	svc.endpoints = newListCollector(endpointListTimeout, endpointListMaxDuration, svc.onEndpointRoundDone)
 	svc.contacts = newContactSyncer(svc.onContactRoundDone)
+	// 결과의 시작 시각을 tracker와 같은 시계로 기록해 오래된 결과 판별이 시계 교체(테스트)에도 일관되게 합니다.
+	svc.endpoints.now = svc.now
+	svc.contacts.list.now = svc.now
+	svc.fullContacts = newListCollector(contactListTimeout, contactListMaxDuration, svc.onFullContactRoundDone)
+	svc.fullContacts.now = svc.now
 	svc.store = newRedisStore(redis, svc.now)
 
 	return svc
@@ -133,12 +159,14 @@ func (s *SyncService) Start(parent context.Context) {
 
 	// AMI 재연결 시 초기 동기화 처리
 	s.ami.SubscribeEvent("_ClientConnected", func(msg ami.Message) {
-		zap.S().Info("[SyncService] AMI 연결됨. 전체 상태 동기화를 시작합니다.")
-		s.triggerFullSync(ctx)
+		zap.S().Info("[SyncService] AMI 연결됨. 전체 상태 동기화를 요청합니다.")
+		s.requestFullSync() // 이벤트 고루틴을 막지 않도록 동기화 루프에 넘깁니다.
 	})
 
-	// 주기적 전체 동기화 타이머 고루틴 시작
-	s.wg.Go(func() { s.startPeriodicSync(ctx) })
+	// 전체 동기화 루프와 이벤트 후 UserAgent 조회 워커를 각각 단일 고루틴으로 실행합니다.
+	s.wg.Go(func() { s.syncLoop(ctx) })
+	s.wg.Go(func() { s.contactLoop(ctx) })
+	context.AfterFunc(ctx, s.stopTimers)
 }
 
 // Stop 서비스를 정지합니다. 진행 중인 수집 회차와 타이머, 재시도를 폐기하고 서비스 컨텍스트를 취소해
@@ -191,30 +219,10 @@ func (s *SyncService) runCtx() context.Context {
 	return s.ctx
 }
 
-// startPeriodicSync 설정된 주기마다 전체 동기화 및 삭제 단말 정리를 실행합니다.
-func (s *SyncService) startPeriodicSync(ctx context.Context) {
-	ticker := time.NewTicker(s.syncInterval)
-	defer ticker.Stop()
-
-	zap.S().Infof("[SyncService] 주기 동기화 타이머를 시작합니다. (주기: %v)", s.syncInterval)
-
-	for {
-		select {
-		case <-ctx.Done():
-			s.stopTimers()
-			zap.S().Info("[SyncService] 주기 동기화 고루틴을 종료합니다.")
-			return
-		case <-ticker.C:
-			zap.S().Infof("[SyncService] 동기화 주기(%v) 도달. 전체 동기화 및 삭제 단말 정리를 실행합니다.", s.syncInterval)
-			s.triggerFullSync(ctx)
-		}
-	}
-}
-
 // stopTimers 서비스 종료 시 활성화된 내부 타이머를 모두 정리합니다.
 func (s *SyncService) stopTimers() {
-	s.cancelFullSyncRetry()
 	s.endpoints.stop()
+	s.fullContacts.stop()
 	s.contacts.stopTimers()
 }
 

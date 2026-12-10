@@ -10,83 +10,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// triggerFullSync 전체 상태 동기화 요청(PJSIPShowEndpoints)을 전송하고 새 수집 회차를 시작합니다.
-// 이전 회차의 수집 데이터와 타이머는 폐기됩니다.
-//
-// 요청이 실패(응답 타임아웃 등)하면 늦게 도착하는 이벤트는 어느 요청의 것인지 알 수 없어 폐기되므로,
-// 다음 주기 동기화를 기다리지 않고 짧은 간격으로 유한 횟수만 재시도합니다.
-func (s *SyncService) triggerFullSync(ctx context.Context) {
-	s.triggerFullSyncAttempt(ctx, 1)
-}
-
-func (s *SyncService) triggerFullSyncAttempt(ctx context.Context, attempt int) {
-	if s.ami == nil || ctx.Err() != nil {
-		return
-	}
-
-	// 대기 중인 재시도가 있다면 이번 시도가 대신합니다.
-	s.cancelFullSyncRetry()
-
-	s.tracker.markSyncStarted(s.now())
-
-	zap.S().Info("[SyncService] 전체 동기화 요청(PJSIPShowEndpoints)을 전송합니다.")
-
-	err := s.endpoints.begin(func(onActionID func(string)) error {
-		reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
-		defer cancel()
-
-		resp, err := s.ami.ActionContextWithID(reqCtx, ami.Message{"Action": "PJSIPShowEndpoints"}, onActionID)
-		if err == nil {
-			err = checkActionResponse(resp)
-		}
-
-		return err
-	})
-	if err == nil {
-		return
-	}
-
-	if ctx.Err() != nil {
-		zap.S().Debugf("[SyncService] 종료 중이라 PJSIPShowEndpoints 요청을 중단합니다: %v", err)
-		return
-	}
-
-	zap.S().Errorf("[SyncService] PJSIPShowEndpoints 요청 실패: %v", err)
-	s.scheduleFullSyncRetry(ctx, attempt)
-}
-
-// scheduleFullSyncRetry 실패한 전체 동기화를 유한 횟수만 재시도합니다.
-// 그 사이 다른 경로(주기 동기화, 재접속)가 새로 시작하면 취소되고, Stop 시에도 취소됩니다.
-func (s *SyncService) scheduleFullSyncRetry(ctx context.Context, attempt int) {
-	if attempt >= fullSyncMaxAttempts {
-		zap.S().Errorf("[SyncService] 전체 동기화 요청이 %d회 연속 실패했습니다. 다음 주기 동기화까지 대기합니다.", attempt)
-		return
-	}
-
-	zap.S().Warnf("[SyncService] 전체 동기화 요청 실패. %v 후 재시도합니다. (시도 %d/%d)", fullSyncRetryDelay, attempt, fullSyncMaxAttempts)
-
-	s.retryMu.Lock()
-	defer s.retryMu.Unlock()
-
-	if s.retryTimer != nil {
-		s.retryTimer.Stop()
-	}
-
-	s.retryTimer = time.AfterFunc(fullSyncRetryDelay, func() {
-		s.run(func() { s.triggerFullSyncAttempt(ctx, attempt+1) })
-	})
-}
-
-func (s *SyncService) cancelFullSyncRetry() {
-	s.retryMu.Lock()
-	defer s.retryMu.Unlock()
-
-	if s.retryTimer != nil {
-		s.retryTimer.Stop()
-		s.retryTimer = nil
-	}
-}
-
 // handlerEndpointList 장치의 초기 상태 정보 이벤트를 처리합니다.
 func (s *SyncService) handlerEndpointList(_ context.Context, msg ami.Message) {
 	device := msg["ObjectName"]
@@ -146,7 +69,7 @@ func (s *SyncService) handlerEndpointListComplete(_ context.Context, msg ami.Mes
 	}
 }
 
-// onEndpointRoundDone 종료된 EndpointList 회차의 결과를 반영합니다.
+// onEndpointRoundDone 종료된 EndpointList 회차의 결과를 반영한 뒤, 기다리는 동기화 루프에 완료 여부를 알립니다.
 // 완전한 목록(complete)일 때만 삭제된 단말을 정리합니다. 타임아웃 등으로 일부만 수신한 목록을 기준으로 정리하면
 // 수신하지 못한 정상 단말의 키까지 삭제되기 때문입니다.
 func (s *SyncService) onEndpointRoundDone(res collectResult[EndpointData]) {
@@ -155,43 +78,48 @@ func (s *SyncService) onEndpointRoundDone(res collectResult[EndpointData]) {
 			zap.S().Warnf("[SyncService] EndpointList를 끝까지 수신하지 못했습니다. 수신된 %d개까지만 업데이트합니다. (삭제 단말 정리는 건너뜁니다)", len(res.Items))
 		}
 
+		defer logApplyElapsed("EndpointList", len(res.Items), time.Now())
+
 		s.flushEndpointItems(s.runCtx(), res)
+		notifyRoundDone(s.endpointsDone, res.Complete)
 	})
 }
 
-// flushEndpointItems 조회된 단말 기준으로 tracker와 Redis를 갱신하고 삭제된 단말을 정리한 뒤, 갱신이 있었다면 ContactList 조회를 요청합니다.
+// flushEndpointItems 조회된 단말 기준으로 tracker와 Redis를 갱신하고, 완전한 목록이면 삭제된 단말을 정리합니다.
 func (s *SyncService) flushEndpointItems(ctx context.Context, res collectResult[EndpointData]) {
 	if len(res.Keys) == 0 && !res.Complete {
 		zap.S().Debug("[SyncService] 단말 버퍼가 비어 있어 업데이트를 건너뜁니다.")
 		return
 	}
 
-	if !s.applyEndpointItems(ctx, res) {
-		return
-	}
-
-	// 이후 ContactList로 UserAgent 값을 업데이트 (AMI 요청이므로 flushMu 밖에서 수행)
-	s.requestContacts(ctx)
+	s.applyEndpointItems(ctx, res)
 }
 
 // applyEndpointItems 단말 목록을 tracker와 Redis에 반영합니다. 반영 구간은 flushMu로 직렬화합니다.
-// Redis에 갱신한 단말이 있으면 true를 반환합니다.
-func (s *SyncService) applyEndpointItems(ctx context.Context, res collectResult[EndpointData]) bool {
+func (s *SyncService) applyEndpointItems(ctx context.Context, res collectResult[EndpointData]) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
-	// 1. 알려진 엔드포인트 목록 갱신 및 Asterisk에서 삭제된 단말 제거
-	s.tracker.updateKnownEndpoints(res.Keys, res.Complete)
+	// 1. 알려진 단말 목록 갱신. 완전한 목록이면 Asterisk에서 삭제된 단말도 제거합니다. (삭제는 여기서만 일어납니다)
+	// 이 회차 요청 이후 실시간 이벤트로 추가·갱신된 단말은 스냅샷에 없을 수 있으므로 삭제 대상에서 제외합니다.
+	// 완전한 회차(Complete)는 마지막 항목을 받는 AMI 이벤트 고루틴에서 반영되므로, 아래 보호 집합 계산과 갱신·삭제 사이에 이벤트 핸들러가 끼어들지 않습니다.
+	// 시간 초과로 끝나는 불완전 회차는 타이머 고루틴에서 실행될 수 있으나 삭제 정리를 하지 않고 알려진 단말에 합치기만 합니다.
+	keep := res.Keys
+	if res.Complete {
+		keep = withRegistered(res.Keys, s.tracker.eventsSince(res.StartedAt))
+	}
+
+	s.tracker.updateKnownEndpoints(keep, res.Complete)
 
 	if res.Complete {
 		// ListItems: 0 처럼 목록이 비어 있어도 완전한 목록이면 모든 단말이 삭제된 것이므로 정리합니다.
-		s.store.cleanupDeletedEndpoints(ctx, res.Keys)
-		s.tracker.pruneDeletedViews(res.Keys)
+		s.store.cleanupDeletedEndpoints(ctx, keep)
+		s.tracker.pruneDeletedViews(keep)
 	}
 
 	if len(res.Items) == 0 {
 		zap.S().Debug("[SyncService] 업데이트할 단말이 없어 Redis 갱신을 건너뜁니다.")
-		return false
+		return
 	}
 
 	// 2. 조회된 단말 기준으로 Redis 일괄 업데이트 (Pipeline 배치 처리)
@@ -205,6 +133,36 @@ func (s *SyncService) applyEndpointItems(ctx context.Context, res collectResult[
 		},
 		s.tracker.shouldSyncFullSyncReachability,
 	)
+}
 
-	return true
+// withRegistered 스냅샷 키 집합에 실시간 이벤트로 추가·갱신된 단말을 합친 새 집합을 반환합니다. 입력 집합은 변경하지 않습니다.
+func withRegistered(keys, registered map[string]struct{}) map[string]struct{} {
+	if len(registered) == 0 {
+		return keys
+	}
+
+	out := make(map[string]struct{}, len(keys)+len(registered))
+	for k := range keys {
+		out[k] = struct{}{}
+	}
+
+	for k := range registered {
+		out[k] = struct{}{}
+	}
+
+	return out
+}
+
+// logApplyElapsed 목록 결과를 반영하는 데 걸린 시간을 남깁니다.
+// 반영은 AMI 이벤트 고루틴에서 실행되므로 이 시간만큼 뒤따르는 실시간 이벤트 처리가 지연됩니다.
+// 지연이 길면(1초 이상) Warn으로 남겨 구조 변경 필요 여부를 판단할 수 있게 합니다.
+func logApplyElapsed(kind string, items int, startedAt time.Time) {
+	elapsed := time.Since(startedAt)
+
+	if elapsed >= time.Second {
+		zap.S().Warnf("[SyncService] %s 반영에 %s 걸렸습니다. (항목 %d개) 이 시간 동안 실시간 이벤트 처리가 지연되었습니다.", kind, elapsed.Round(time.Millisecond), items)
+		return
+	}
+
+	zap.S().Infof("[SyncService] %s 반영 완료: %s (항목 %d개)", kind, elapsed.Round(time.Millisecond), items)
 }

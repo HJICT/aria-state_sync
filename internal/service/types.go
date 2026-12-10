@@ -42,8 +42,7 @@ const (
 	contactSyncBatchThreshold = 20
 	endpointListTimeout       = 5 * time.Second  // 이벤트 간 최대 무수신(idle) 시간
 	endpointListMaxDuration   = 30 * time.Second // 한 회차의 EndpointList 수집 상한
-	fullSyncMaxAttempts       = 3
-	fullSyncRetryDelay        = 10 * time.Second
+	syncRetryDelay            = 10 * time.Second // 전체 동기화·Contact 목록 조회 실패 시 재시도 간격 (성공할 때까지 반복)
 	contactListTimeout        = 5 * time.Second  // 이벤트 간 최대 무수신(idle) 시간
 	contactListMaxDuration    = 30 * time.Second // 한 회차의 ContactList 수집 상한
 	amiActionTimeout          = 5 * time.Second

@@ -6,9 +6,11 @@ import (
 	"time"
 
 	ami "common_lib/asterisk"
+
+	"github.com/alicebob/miniredis/v2"
 )
 
-// beginTestEndpointRound AMI 없이 EndpointList 수집 회차를 시작합니다. (triggerFullSync의 AMI 전송을 대신)
+// beginTestEndpointRound AMI 없이 EndpointList 수집 회차를 시작합니다. (동기화 루프의 AMI 전송을 대신)
 func beginTestEndpointRound(t *testing.T, svc *SyncService, actionID string) {
 	t.Helper()
 
@@ -205,4 +207,110 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 
 	t.Fatalf("timeout waiting for %s", what)
+}
+
+func TestFullSync_RegistrationDuringRoundIsNotDeleted(t *testing.T) {
+	setup := func(t *testing.T) (*SyncService, *miniredis.Miniredis, context.Context) {
+		t.Helper()
+
+		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.nowFunc = func() time.Time { return time.Date(2026, 12, 10, 10, 0, 10, 0, time.Local) }
+		mr.HSet(reachabilityKey("2000"), "state", "Reachable") // 회차 이전부터 있던 단말
+		mr.HSet(reachabilityKey("1001"), "state", "Reachable")
+
+		return svc, mr, context.Background()
+	}
+
+	snapshot := testEndpointRound(map[string]EndpointData{
+		"1001": {DeviceState: DeviceStateIdle, ReachableState: ReachableStateAvailable},
+	}, true)
+	snapshot.StartedAt = time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local) // 회차 요청 시각. 등록(10:00:10)은 그 이후
+
+	t.Run("회차 중 가용 상태로 등록된 단말은 보존", func(t *testing.T) {
+		svc, mr, ctx := setup(t)
+
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Reachable", "URI": "sip:3000@10.0.0.3:5060"})
+		svc.flushEndpointItems(ctx, snapshot)
+
+		if !mr.Exists(reachabilityKey("3000")) {
+			t.Error("신규 등록 단말의 Redis 키가 삭제되었습니다")
+		}
+
+		if _, ok := svc.tracker.eventsSince(snapshot.StartedAt)["3000"]; !ok {
+			t.Error("신규 등록 단말이 이벤트 단말 목록에서 제외되었습니다")
+		}
+
+		if _, ok := svc.tracker.views["3000"]; !ok {
+			t.Error("신규 등록 단말의 뷰가 삭제되었습니다")
+		}
+	})
+
+	t.Run("회차 이전부터 있던 단말은 스냅샷에 없으면 삭제", func(t *testing.T) {
+		svc, mr, ctx := setup(t)
+
+		svc.flushEndpointItems(ctx, snapshot)
+
+		if mr.Exists(reachabilityKey("2000")) {
+			t.Error("삭제된 단말의 Redis 키가 남아 있습니다")
+		}
+	})
+
+	t.Run("회차 요청 이후 Removed 이벤트를 받은 단말은 이번 회차에서는 보존 (다음 회차에서 정리)", func(t *testing.T) {
+		svc, mr, ctx := setup(t)
+
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"2000": {}, "1001": {}}, true) // 이미 알려진 단말
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "2000", "ContactStatus": "Removed", "URI": "sip:2000@10.0.0.2:5060"})
+		svc.flushEndpointItems(ctx, snapshot)
+
+		if !mr.Exists(reachabilityKey("2000")) {
+			t.Error("회차 요청 이후 이벤트가 있었던 단말을 그 회차 스냅샷만으로 삭제했습니다")
+		}
+	})
+
+	t.Run("회차 중 등록 후 Removed 되어도 보존 (다른 Contact가 남아 있을 수 있음)", func(t *testing.T) {
+		svc, mr, ctx := setup(t)
+
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Reachable", "URI": "sip:3000@10.0.0.3:5060"})
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Removed", "URI": "sip:3000@10.0.0.3:5060"})
+		svc.flushEndpointItems(ctx, snapshot)
+
+		if !mr.Exists(reachabilityKey("3000")) {
+			t.Error("Contact 하나가 Removed 되었다고 등록된 단말의 Redis 키가 삭제되었습니다")
+		}
+	})
+
+	t.Run("회차 중 등록 후 Unreachable 된 단말은 보존", func(t *testing.T) {
+		svc, mr, ctx := setup(t)
+
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Reachable", "URI": "sip:3000@10.0.0.3:5060"})
+		svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Unreachable", "URI": "sip:3000@10.0.0.3:5060"})
+		svc.flushEndpointItems(ctx, snapshot)
+
+		if !mr.Exists(reachabilityKey("3000")) {
+			t.Error("일시적으로 Unreachable 된 단말의 Redis 키가 삭제되었습니다")
+		}
+	})
+}
+
+func TestFullSync_LateRoundProtectsRegistrationsSinceItsOwnStart(t *testing.T) {
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	svc.nowFunc = func() time.Time { return base.Add(time.Second) } // 회차 시작(T0) 직후 등록
+
+	svc.handlerContactStateChange(ctx, ami.Message{"EndpointName": "3000", "ContactStatus": "Reachable", "URI": "sip:3000@10.0.0.3:5060"})
+
+	// 그 뒤 새 시도(T0+10s)가 시작되었고, T0에 시작한 이전 회차의 완전 목록이 늦게 반영됩니다.
+	svc.tracker.markSyncStarted(base.Add(10 * time.Second))
+
+	late := testEndpointRound(map[string]EndpointData{
+		"1001": {DeviceState: DeviceStateIdle, ReachableState: ReachableStateAvailable},
+	}, true)
+	late.StartedAt = base
+	svc.flushEndpointItems(ctx, late)
+
+	if !mr.Exists(reachabilityKey("3000")) {
+		t.Error("이전 회차 시작 이후 등록된 단말이 새 주기 기준으로 평가되어 삭제되었습니다")
+	}
 }
