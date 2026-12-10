@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"strconv"
+	"errors"
 	"sync"
 	"time"
 
@@ -11,28 +11,25 @@ import (
 	"go.uber.org/zap"
 )
 
-// contactSyncer 는 ContactList 버퍼링, 전체 조회 진행 상태, 단건/배치 디바운스 스케줄링을 관리합니다.
-// reqMu와 bufMu는 절대 중첩해서 획득하지 않아 데드락을 방지합니다.
+// contactSyncer 는 Contact 전체 조회(PJSIPShowContacts)의 진행 상태와 단건/배치 디바운스 스케줄링을 관리합니다.
+// ContactList 이벤트 수집 자체는 listCollector가 회차(ActionID) 단위로 담당합니다.
+//
+// 같은 endpoint에 Contact가 여러 개(max_contacts>1)이면 수신 순서상 마지막 항목이 저장됩니다.
+// 완료 판정은 항목 수가 아니라 수신한 ContactList 이벤트 수와 ListItems를 비교합니다.
 type contactSyncer struct {
 	reqMu            sync.Mutex
-	reqGen           uint64
 	requested        bool
 	resyncNeeded     bool
 	syncTimer        *time.Timer
 	pendingEndpoints map[string]struct{}
 
-	bufMu    sync.Mutex
-	bufGen   uint64
-	buffer   map[string]ContactItem
-	bufTimer *time.Timer
-	expected int
-	received int
+	list *listCollector[ContactItem]
 }
 
-func newContactSyncer() *contactSyncer {
+func newContactSyncer(onDone func(collectResult[ContactItem])) *contactSyncer {
 	return &contactSyncer{
 		pendingEndpoints: make(map[string]struct{}),
-		buffer:           make(map[string]ContactItem),
+		list:             newListCollector(contactListTimeout, contactListMaxDuration, onDone),
 	}
 }
 
@@ -45,128 +42,36 @@ func (c *contactSyncer) stopTimers() {
 
 	c.reqMu.Unlock()
 
-	c.bufMu.Lock()
-	if c.bufTimer != nil {
-		c.bufTimer.Stop()
-		c.bufTimer = nil
-	}
-
-	c.bufMu.Unlock()
+	c.list.stop()
 }
 
-func (c *contactSyncer) tryBeginRequest() (uint64, bool) {
+// tryBeginRequest 전체 조회가 진행 중이 아니면 진행 중으로 표시하고 true를 반환합니다.
+// 이미 진행 중이면 완료 후 재요청하도록 예약하고 false를 반환합니다.
+func (c *contactSyncer) tryBeginRequest() bool {
 	c.reqMu.Lock()
 	defer c.reqMu.Unlock()
 
 	if c.requested {
 		c.resyncNeeded = true
-		return 0, false
+		return false
 	}
 
-	c.reqGen++
 	c.requested = true
 	c.resyncNeeded = false
 
-	return c.reqGen, true
+	return true
 }
 
-func (c *contactSyncer) finishRequest(gen uint64) bool {
+// finishRequest 전체 조회를 종료 상태로 되돌리고, 진행 중 재요청이 예약되었는지 반환합니다.
+func (c *contactSyncer) finishRequest() bool {
 	c.reqMu.Lock()
 	defer c.reqMu.Unlock()
-
-	if !c.requested || (gen != 0 && c.reqGen != gen) {
-		return false
-	}
 
 	c.requested = false
 	resync := c.resyncNeeded
 	c.resyncNeeded = false
 
 	return resync
-}
-
-func (c *contactSyncer) resetBufferWithTimeout(gen uint64, onTimeout func()) {
-	c.bufMu.Lock()
-	defer c.bufMu.Unlock()
-
-	c.bufGen = gen
-	c.buffer = make(map[string]ContactItem)
-	c.expected = 0
-	c.received = 0
-	if c.bufTimer != nil {
-		c.bufTimer.Stop()
-	}
-
-	c.bufTimer = time.AfterFunc(contactListTimeout, onTimeout)
-}
-
-func (c *contactSyncer) stopBufferTimer(gen uint64) {
-	c.bufMu.Lock()
-	defer c.bufMu.Unlock()
-
-	if gen != 0 && c.bufGen != gen {
-		return
-	}
-
-	if c.bufTimer != nil {
-		c.bufTimer.Stop()
-		c.bufTimer = nil
-	}
-}
-
-func (c *contactSyncer) recordItem(item ContactItem, storeItem bool, onTimeout func()) (received int, bufLen int, expected int, shouldFlush bool) {
-	c.bufMu.Lock()
-	defer c.bufMu.Unlock()
-
-	c.received++
-	if storeItem {
-		c.buffer[item.Endpoint] = item
-	}
-
-	received = c.received
-	bufLen = len(c.buffer)
-	expected = c.expected
-
-	if c.expected > 0 && c.received >= c.expected {
-		shouldFlush = true
-	} else if c.bufTimer == nil {
-		c.bufTimer = time.AfterFunc(contactListTimeout, onTimeout)
-	}
-
-	return received, bufLen, expected, shouldFlush
-}
-
-func (c *contactSyncer) setExpected(expected int) (currentCount int, shouldFlush bool) {
-	c.bufMu.Lock()
-	defer c.bufMu.Unlock()
-
-	c.expected = expected
-	currentCount = c.received
-	shouldFlush = c.received >= c.expected
-
-	return currentCount, shouldFlush
-}
-
-func (c *contactSyncer) drainBuffer(expectedGen uint64) (map[string]ContactItem, uint64, bool) {
-	c.bufMu.Lock()
-	defer c.bufMu.Unlock()
-
-	if expectedGen != 0 && c.bufGen != expectedGen {
-		return nil, 0, false
-	}
-
-	gen := c.bufGen
-	buffer := c.buffer
-	c.bufGen = 0
-	c.buffer = make(map[string]ContactItem)
-	c.expected = 0
-	c.received = 0
-	if c.bufTimer != nil {
-		c.bufTimer.Stop()
-		c.bufTimer = nil
-	}
-
-	return buffer, gen, true
 }
 
 func (c *contactSyncer) schedulePending(exten string, onFire func()) {
@@ -200,45 +105,45 @@ func (c *contactSyncer) drainPending() map[string]struct{} {
 	return pending
 }
 
-// requestContacts Contact 및 UserAgent 조회를 위해 PJSIPShowContacts 액션을 전송합니다.
+// requestContacts Contact 및 UserAgent 조회를 위해 PJSIPShowContacts 액션을 전송하고 새 수집 회차를 시작합니다.
 func (s *SyncService) requestContacts(ctx context.Context) {
 	if s.ami == nil || ctx.Err() != nil {
 		return
 	}
 
-	gen, ok := s.contacts.tryBeginRequest()
-	if !ok {
+	if !s.contacts.tryBeginRequest() {
 		zap.S().Debug("[SyncService] Contact 목록 조회가 이미 진행 중이어서 완료 후 재요청을 예약합니다.")
 		return
 	}
 
-	// Contact 버퍼 초기화 및 무응답 대비 타임아웃 타이머 시작
-	s.contacts.resetBufferWithTimeout(gen, func() {
-		zap.S().Warn("[SyncService] ContactList 타임아웃(5초). 수신된 Contact까지만 업데이트합니다.")
-		s.flushContactBuffer(ctx, gen)
-	})
-
 	zap.S().Info("[SyncService] UserAgent 갱신을 위해 Contact 목록(PJSIPShowContacts)을 요청합니다.")
 
-	reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
-	defer cancel()
+	err := s.contacts.list.begin(func(onActionID func(string)) error {
+		reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
+		defer cancel()
 
-	resp, err := s.ami.ActionContext(reqCtx, ami.Message{
-		"Action": "PJSIPShowContacts",
+		resp, err := s.ami.ActionContextWithID(reqCtx, ami.Message{"Action": "PJSIPShowContacts"}, onActionID)
+		if err == nil {
+			err = checkActionResponse(resp)
+		}
+
+		return err
 	})
 	if err == nil {
-		err = checkActionResponse(resp)
+		return
 	}
 
-	if err != nil {
-		s.contacts.stopBufferTimer(gen)
-		resync := s.contacts.finishRequest(gen)
+	resync := s.contacts.finishRequest()
 
-		zap.S().Errorf("[SyncService] PJSIPShowContacts 요청 실패: %v", err)
+	if ctx.Err() != nil {
+		zap.S().Debugf("[SyncService] 종료 중이라 PJSIPShowContacts 요청을 중단합니다: %v", err)
+		return
+	}
 
-		if resync && ctx.Err() == nil {
-			go s.requestContacts(ctx)
-		}
+	zap.S().Errorf("[SyncService] PJSIPShowContacts 요청 실패: %v", err)
+
+	if resync {
+		go s.run(func() { s.requestContacts(ctx) })
 	}
 }
 
@@ -290,13 +195,14 @@ func (s *SyncService) handlerContactStatusDetail(ctx context.Context, msg ami.Me
 	s.store.updateContactDetail(ctx, endpoint, userAgent, ip)
 }
 
-// handlerContactList Contact 정보 이벤트를 버퍼에 수집합니다.
-func (s *SyncService) handlerContactList(ctx context.Context, msg ami.Message) {
+// handlerContactList Contact 정보 이벤트를 현재 수집 회차에 반영합니다.
+func (s *SyncService) handlerContactList(_ context.Context, msg ami.Message) {
 	endpoint := msg["Endpoint"]
 	userAgent := msg["UserAgent"]
 	viaAddr := msg["ViaAddr"]
 	uri := msg["Uri"]
 	status := msg["Status"]
+	actionID := msg["ActionID"]
 
 	ip := extractSipIPv4(uri)
 	if ip == "" && viaAddr != "" {
@@ -306,80 +212,79 @@ func (s *SyncService) handlerContactList(ctx context.Context, msg ami.Message) {
 	isAvailable := status == "" || parseContactState(status) == ReachableStateAvailable
 	storeItem := endpoint != "" && userAgent != "" && isAvailable
 
-	item := ContactItem{
+	info := s.contacts.list.add(actionID, endpoint, ContactItem{
 		Endpoint:  endpoint,
 		UserAgent: userAgent,
 		IPAddress: ip,
+	}, storeItem)
+	if !info.Accepted {
+		zap.S().Debugf("[ContactList] 현재 Contact 조회 회차의 이벤트가 아니어서 폐기합니다. (Endpoint=%q, ActionID=%q)", endpoint, actionID)
+		return
 	}
-
-	received, bufLen, expected, shouldFlush := s.contacts.recordItem(item, storeItem, func() {
-		zap.S().Warn("[SyncService] ContactList 타임아웃(5초). 수신된 Contact까지만 업데이트합니다.")
-		s.flushContactBuffer(ctx, 0)
-	})
 
 	switch {
 	case endpoint == "" || userAgent == "":
-		zap.S().Debugf("[ContactList] 필수 필드 누락으로 버퍼 저장 생략: Endpoint=%q, UserAgent=%q (수신: %d, 예상: %d)", endpoint, userAgent, received, expected)
+		zap.S().Debugf("[ContactList] 필수 필드 누락으로 버퍼 저장 생략: Endpoint=%q, UserAgent=%q (수신: %d, 예상: %d)", endpoint, userAgent, info.Received, info.Expected)
 	case !isAvailable:
-		zap.S().Debugf("[ContactList] 비가용 Contact 무시: Endpoint=%s, Status=%q (수신: %d, 예상: %d)", endpoint, status, received, expected)
+		zap.S().Debugf("[ContactList] 비가용 Contact 무시: Endpoint=%s, Status=%q (수신: %d, 예상: %d)", endpoint, status, info.Received, info.Expected)
 	default:
-		zap.S().Debugf("[ContactList] 버퍼 저장: %s -> IP=%s, UA=%s (버퍼: %d, 수신: %d, 예상: %d)", endpoint, ip, userAgent, bufLen, received, expected)
-	}
-
-	if shouldFlush {
-		s.flushContactBuffer(ctx, 0)
+		zap.S().Debugf("[ContactList] 버퍼 저장: %s -> IP=%s, UA=%s (수신: %d, 예상: %d)", endpoint, ip, userAgent, info.Received, info.Expected)
 	}
 }
 
 // handlerContactListComplete Contact 조회 완료 이벤트를 처리합니다.
-func (s *SyncService) handlerContactListComplete(ctx context.Context, msg ami.Message) {
-	listItemsStr := msg["ListItems"]
-	zap.S().Debugf("[ContactListComplete] 완료 이벤트 수신 (ListItems: %q)", listItemsStr)
+// 수신한 이벤트 수가 ListItems에 도달하면 회차가 종료되어 onContactRoundDone이 호출됩니다.
+func (s *SyncService) handlerContactListComplete(_ context.Context, msg ami.Message) {
+	listItems := msg["ListItems"]
+	actionID := msg["ActionID"]
 
-	listItems, err := strconv.Atoi(listItemsStr)
-	if err != nil {
-		zap.S().Warnf("[ContactListComplete] ListItems 파싱 실패: %v. 즉시 업데이트합니다.", err)
-		s.flushContactBuffer(ctx, 0)
-		return
-	}
+	zap.S().Debugf("[ContactListComplete] 완료 이벤트 수신 (ListItems: %q)", listItems)
 
-	currentCount, shouldFlush := s.contacts.setExpected(listItems)
-	if shouldFlush {
-		s.flushContactBuffer(ctx, 0)
-	} else {
-		zap.S().Debugf("[ContactListComplete] 추가 Contact 대기 중 (예상: %d, 수신: %d)", listItems, currentCount)
+	received, expected, err := s.contacts.list.complete(actionID, listItems)
+
+	switch {
+	case errors.Is(err, errNoRound):
+		zap.S().Debugf("[ContactListComplete] 현재 Contact 조회 회차의 이벤트가 아니어서 폐기합니다. (ActionID=%q)", actionID)
+	case err != nil:
+		zap.S().Warnf("[ContactListComplete] ListItems 해석 실패: %v. 수신된 데이터만 즉시 업데이트합니다.", err)
+	default:
+		zap.S().Debugf("[ContactListComplete] 수신 %d / 예상 %d", received, expected)
 	}
 }
 
-// flushContactBuffer 수집된 Contact 목록을 Pipeline으로 Redis에 일괄 업데이트하고 변경된 내선만 이벤트를 발행합니다.
-func (s *SyncService) flushContactBuffer(ctx context.Context, expectedGen uint64) {
-	buffer, gen, ok := s.contacts.drainBuffer(expectedGen)
-	if !ok {
-		return
-	}
+// onContactRoundDone 종료된 Contact 조회 회차의 결과를 Redis에 일괄 반영하고 변경된 내선만 이벤트를 발행합니다.
+// 조회 중 재요청이 예약되었다면 이어서 다시 요청합니다.
+func (s *SyncService) onContactRoundDone(res collectResult[ContactItem]) {
+	s.run(func() {
+		ctx := s.runCtx()
 
-	resyncNeeded := s.contacts.finishRequest(gen)
+		resync := s.contacts.finishRequest()
 
-	defer func() {
-		if resyncNeeded && ctx.Err() == nil {
-			go s.requestContacts(ctx)
+		defer func() {
+			if resync && ctx.Err() == nil {
+				go s.run(func() { s.requestContacts(ctx) })
+			}
+		}()
+
+		if !res.Complete {
+			zap.S().Warnf("[SyncService] ContactList를 끝까지 수신하지 못했습니다. 수신된 Contact %d개까지만 업데이트합니다.", len(res.Items))
 		}
-	}()
 
-	if len(buffer) == 0 || ctx.Err() != nil {
-		zap.S().Debug("[SyncService] Contact 버퍼가 비어 있거나 컨텍스트가 종료되어 업데이트를 건너뜁니다.")
-		return
-	}
+		if len(res.Items) == 0 || ctx.Err() != nil {
+			zap.S().Debug("[SyncService] Contact 버퍼가 비어 있거나 컨텍스트가 종료되어 업데이트를 건너뜁니다.")
+			return
+		}
 
-	zap.S().Infof("[ContactList] Redis에 Contact %d개를 업데이트합니다. (Pipeline)", len(buffer))
+		zap.S().Infof("[ContactList] Redis에 Contact %d개를 업데이트합니다. (Pipeline)", len(res.Items))
 
-	contacts := make([]ContactItem, 0, len(buffer))
-	for _, item := range buffer {
-		contacts = append(contacts, item)
-	}
+		contacts := make([]ContactItem, 0, len(res.Items))
+		for _, item := range res.Items {
+			contacts = append(contacts, item)
+		}
 
-	updatedCount := s.store.syncContactsBatch(ctx, contacts)
-	zap.S().Infof("[ContactList] Contact %d건 확인 완료 (변경: %d건)", len(contacts), updatedCount)
+		updatedCount := s.store.syncContactsBatch(ctx, contacts)
+		zap.S().Infof("[ContactList] Contact %d건 확인 완료 (변경: %d건)", len(contacts), updatedCount)
+	})
 }
 
 // handlerContactStateChange 장치 네트워크 상태 변화(ContactStatus) 이벤트를 처리합니다.

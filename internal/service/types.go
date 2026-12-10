@@ -40,8 +40,12 @@ const (
 	staleChannelGracePeriod   = 2 * time.Second
 	contactSyncCoalesceDelay  = 1 * time.Second
 	contactSyncBatchThreshold = 20
-	endpointListTimeout       = 5 * time.Second
-	contactListTimeout        = 5 * time.Second
+	endpointListTimeout       = 5 * time.Second  // 이벤트 간 최대 무수신(idle) 시간
+	endpointListMaxDuration   = 30 * time.Second // 한 회차의 EndpointList 수집 상한
+	fullSyncMaxAttempts       = 3
+	fullSyncRetryDelay        = 10 * time.Second
+	contactListTimeout        = 5 * time.Second  // 이벤트 간 최대 무수신(idle) 시간
+	contactListMaxDuration    = 30 * time.Second // 한 회차의 ContactList 수집 상한
 	amiActionTimeout          = 5 * time.Second
 	redisBatchSize            = 500
 )

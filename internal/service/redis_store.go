@@ -524,7 +524,7 @@ func (r *redisStore) syncContactsChunk(ctx context.Context, chunk []ContactItem,
 }
 
 // cleanupDeletedEndpoints Asterisk에서 삭제된 단말을 SCAN 커서로 안전하게 감지하여 Redis에서 일괄 제거합니다.
-func (r *redisStore) cleanupDeletedEndpoints(ctx context.Context, currentEndpoints map[string]EndpointData) {
+func (r *redisStore) cleanupDeletedEndpoints(ctx context.Context, currentEndpoints map[string]struct{}) {
 	deletedExtens := make(map[string]struct{})
 
 	// KEYS 대신 SCAN 커서를 사용하여 Redis 블로킹(Stop-the-World) 방지

@@ -67,13 +67,15 @@ func (t *stateTracker) markSyncStarted(now time.Time) {
 	t.mu.Unlock()
 }
 
-func (t *stateTracker) updateKnownEndpoints(buffer map[string]EndpointData, complete bool) {
+// updateKnownEndpoints 조회된 단말 키 집합으로 알려진 엔드포인트 목록을 갱신합니다.
+// complete가 true이면 목록 전체를 교체하고, 아니면 기존 목록에 합칩니다.
+func (t *stateTracker) updateKnownEndpoints(keys map[string]struct{}, complete bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if complete {
-		next := make(map[string]struct{}, len(buffer))
-		for dev := range buffer {
+		next := make(map[string]struct{}, len(keys))
+		for dev := range keys {
 			next[dev] = struct{}{}
 		}
 
@@ -82,13 +84,13 @@ func (t *stateTracker) updateKnownEndpoints(buffer map[string]EndpointData, comp
 		return
 	}
 
-	for dev := range buffer {
+	for dev := range keys {
 		t.knownEndpoints[dev] = struct{}{}
 	}
 }
 
 // pruneDeletedViews 전체 동기화 완료 시 현재 목록에 없는 단말의 메모리 뷰와 채널 인덱스를 정리합니다.
-func (t *stateTracker) pruneDeletedViews(currentEndpoints map[string]EndpointData) {
+func (t *stateTracker) pruneDeletedViews(currentEndpoints map[string]struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 

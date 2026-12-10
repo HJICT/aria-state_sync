@@ -115,6 +115,12 @@ func run() int {
 	// 프로그램 종료 시 연결을 안전하게 닫습니다.
 	defer amiClient.Close()
 
+	// defer는 역순으로 실행되므로 AMI 연결을 닫기 전에 서비스(타이머, 진행 중인 작업)를 먼저 정지합니다.
+	defer func() {
+		syncService.Stop()
+		syncService.Wait()
+	}()
+
 	zap.S().Info("Asterisk AMI에 연결합니다.")
 	if err := connectAMIWithRetry(ctx, amiClient.Connect, amiConnectMaxAttempts, amiConnectInitialBackoff, amiConnectMaxBackoff); err != nil {
 		if errors.Is(err, context.Canceled) {
