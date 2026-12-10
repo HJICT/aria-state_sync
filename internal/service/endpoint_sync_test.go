@@ -158,6 +158,40 @@ func TestEndpointSync_StopPreventsTimerFlush(t *testing.T) {
 	}
 }
 
+func TestSyncReachableScript_EmptyUserAgentPreservesExisting(t *testing.T) {
+	// #8: UserAgent를 알 수 없어(조회 실패 등) 빈 값이 전달되어도 Redis의 기존 값을 지우지 않습니다.
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	ctx := context.Background()
+	key := "asterisk:exten:1001:reachability"
+
+	mr.HSet(key, "state", string(ReachableStateAvailable), "ip_address", "192.168.1.10", "user_agent", "KeepMe/1.0")
+
+	changed, err := syncReachableStateIfChangedScript.Run(ctx, svc.store.client, []string{key},
+		string(ReachableStateAvailable), "192.168.1.10", "").Int()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if changed != 0 {
+		t.Errorf("changed = %d, want 0 (변경 없음)", changed)
+	}
+
+	if got := mr.HGet(key, "user_agent"); got != "KeepMe/1.0" {
+		t.Errorf("user_agent = %q, want %q", got, "KeepMe/1.0")
+	}
+
+	// 다른 필드가 변경되어도 UserAgent는 보존됩니다.
+	changed, err = syncReachableStateIfChangedScript.Run(ctx, svc.store.client, []string{key},
+		string(ReachableStateUnavailable), "192.168.1.10", "").Int()
+	if err != nil || changed != 1 {
+		t.Fatalf("changed = %d, err = %v, want 1", changed, err)
+	}
+
+	if got := mr.HGet(key, "user_agent"); got != "KeepMe/1.0" {
+		t.Errorf("상태 변경 후 user_agent = %q, want %q", got, "KeepMe/1.0")
+	}
+}
+
 func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 
