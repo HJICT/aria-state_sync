@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -14,6 +15,9 @@ var (
 	pjsipChannelRegex = regexp.MustCompile(`^PJSIP/(.+)-[0-9a-fA-F]{8}$`)
 )
 
+// errAMIResponse AMI가 요청을 받았지만 실패 응답을 돌려준 경우입니다. (전송 오류·타임아웃과 구분)
+var errAMIResponse = errors.New("AMI 응답 실패")
+
 // checkActionResponse AMI 액션 응답이 Success가 아니면(예: 권한 부족, 잘못된 액션) 에러로 변환합니다.
 // Action은 AMI가 Response: Error로 응답해도 err 없이 반환하므로 호출자가 직접 확인해야 합니다.
 func checkActionResponse(resp ami.Message) error {
@@ -21,7 +25,7 @@ func checkActionResponse(resp ami.Message) error {
 		return nil
 	}
 
-	return fmt.Errorf("AMI 응답 실패: Response=%q, Message=%q", resp["Response"], resp["Message"])
+	return fmt.Errorf("%w: Response=%q, Message=%q", errAMIResponse, resp["Response"], resp["Message"])
 }
 
 func normalizeConnectedLine(val string) string {
@@ -54,6 +58,11 @@ func parseDeviceState(state string) DeviceState {
 	default:
 		return DeviceStateUnknown
 	}
+}
+
+// isInvalidDeviceState DeviceStateChange의 State가 INVALID(Asterisk가 모르는 장치)인지 반환합니다.
+func isInvalidDeviceState(state string) bool {
+	return state == "INVALID" || state == "Invalid"
 }
 
 // parseContactState ContactStatus 문자열을 표준 ReachableState 변환합니다.

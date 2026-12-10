@@ -20,10 +20,16 @@ func (s *SyncService) handlerDeviceStateChange(ctx context.Context, msg ami.Mess
 		return
 	}
 
+	// INVALID는 Asterisk가 모르는 장치(삭제·설정 변경 중 등)라는 뜻입니다. 삭제 판단은 전체 동기화에서만 하므로 상태에 반영하지 않습니다.
+	if isInvalidDeviceState(stateStr) {
+		zap.S().Debugf("[DeviceStateChange] INVALID 장치 상태 무시: Device=%q", msg["Device"])
+		return
+	}
+
 	newState := parseDeviceState(stateStr)
 	snap, allowed := s.tracker.applyDeviceStateChange(exten, newState, s.now())
 	if !allowed {
-		zap.S().Debugf("[DeviceStateChange] 미등록 단말 이벤트 무시: Device=%q, State=%q", msg["Device"], stateStr)
+		zap.S().Debugf("[DeviceStateChange] 알려지지 않은 단말 이벤트 무시: Device=%q, State=%q", msg["Device"], stateStr)
 		return
 	}
 
@@ -94,7 +100,7 @@ func (s *SyncService) handlerNewStateChange(ctx context.Context, msg ami.Message
 		}
 	})
 	if !allowed {
-		zap.S().Debugf("[NewState] 미등록 단말 채널 무시: Exten=%s, Channel=%q", exten, msg["Channel"])
+		zap.S().Debugf("[NewState] 알려지지 않은 단말 채널 무시: Exten=%s, Channel=%q", exten, msg["Channel"])
 		return
 	}
 

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -94,20 +95,26 @@ return {1, nextClass, nextNum, nextName}
 `)
 
 // syncReachableStateIfChangedScript 는 Redis의 현재 Reachability Hash 값과 비교하여 변경된 경우에만 저장합니다.
+// ARGV[3](user_agent)이 비어 있으면 UserAgent를 알 수 없다는 뜻이므로 기존 값을 보존합니다. (일시적 조회 실패로 빈 값을 덮어쓰지 않기 위함)
 // 실제로 상태가 변경된 경우 1, 변경되지 않은 경우 0을 반환합니다.
 var syncReachableStateIfChangedScript = goredis.NewScript(`
 local curState = redis.call('HGET', KEYS[1], 'state')
 local curIP    = redis.call('HGET', KEYS[1], 'ip_address')
 local curUA    = redis.call('HGET', KEYS[1], 'user_agent')
 
-if curState == ARGV[1] and curIP == ARGV[2] and curUA == ARGV[3] then
+local nextUA = ARGV[3]
+if nextUA == '' and curUA then
+    nextUA = curUA
+end
+
+if curState == ARGV[1] and curIP == ARGV[2] and curUA == nextUA then
     return 0
 end
 
 redis.call('HSET', KEYS[1],
     'state', ARGV[1],
     'ip_address', ARGV[2],
-    'user_agent', ARGV[3])
+    'user_agent', nextUA)
 return 1
 `)
 
@@ -237,12 +244,23 @@ func (r *redisStore) fetchExistingUserAgents(ctx context.Context, devices []stri
 			cmds[dev] = pipe.HGet(ctx, reachabilityKey(dev), "user_agent")
 		}
 
-		_, _ = pipe.Exec(ctx) // 키 미존재(redis.Nil) 에러는 무시
+		_, _ = pipe.Exec(ctx) // 개별 명령 결과로 판단합니다. (키 미존재 redis.Nil은 정상)
+
+		var failed int
 
 		for dev, cmd := range cmds {
-			if val, err := cmd.Result(); err == nil && val != "" {
+			val, err := cmd.Result()
+
+			switch {
+			case err == nil && val != "":
 				existingUAs[dev] = val
+			case err != nil && !errors.Is(err, goredis.Nil):
+				failed++
 			}
+		}
+
+		if failed > 0 {
+			zap.S().Warnf("[Redis] 기존 UserAgent 조회에 실패한 단말이 %d개 있습니다. 해당 단말의 UserAgent는 덮어쓰지 않고 보존합니다.", failed)
 		}
 	}
 
@@ -524,7 +542,7 @@ func (r *redisStore) syncContactsChunk(ctx context.Context, chunk []ContactItem,
 }
 
 // cleanupDeletedEndpoints Asterisk에서 삭제된 단말을 SCAN 커서로 안전하게 감지하여 Redis에서 일괄 제거합니다.
-func (r *redisStore) cleanupDeletedEndpoints(ctx context.Context, currentEndpoints map[string]EndpointData) {
+func (r *redisStore) cleanupDeletedEndpoints(ctx context.Context, currentEndpoints map[string]struct{}) {
 	deletedExtens := make(map[string]struct{})
 
 	// KEYS 대신 SCAN 커서를 사용하여 Redis 블로킹(Stop-the-World) 방지

@@ -2,8 +2,7 @@ package service
 
 import (
 	"context"
-	"strconv"
-	"sync"
+	"errors"
 	"time"
 
 	ami "common_lib/asterisk"
@@ -11,133 +10,20 @@ import (
 	"go.uber.org/zap"
 )
 
-// endpointBuffer 는 EndpointList 이벤트 수집 버퍼와 타임아웃 타이머를 스레드 안전하게 관리합니다.
-type endpointBuffer struct {
-	mu            sync.Mutex
-	items         map[string]EndpointData
-	timer         *time.Timer
-	expectedItems int
-}
-
-func newEndpointBuffer() *endpointBuffer {
-	return &endpointBuffer{
-		items: make(map[string]EndpointData),
-	}
-}
-
-func (b *endpointBuffer) reset() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.items = make(map[string]EndpointData)
-	b.expectedItems = 0
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-}
-
-func (b *endpointBuffer) stopTimer() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-}
-
-func (b *endpointBuffer) put(
-	device string,
-	deviceState DeviceState,
-	reachableState ReachableState,
-	ipaddr string,
-	onTimeout func(),
-) (bufLen int, expected int, shouldFlush bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	data := b.items[device]
-	data.DeviceState = deviceState
-	data.ReachableState = reachableState
-	if ipaddr != "" {
-		data.IPAddress = ipaddr
-	}
-
-	b.items[device] = data
-	bufLen = len(b.items)
-	expected = b.expectedItems
-
-	if b.expectedItems > 0 && bufLen >= b.expectedItems {
-		shouldFlush = true
-	} else if b.timer == nil {
-		b.timer = time.AfterFunc(endpointListTimeout, onTimeout)
-	}
-
-	return bufLen, expected, shouldFlush
-}
-
-func (b *endpointBuffer) setExpected(expected int) (currentCount int, shouldFlush bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	b.expectedItems = expected
-	currentCount = len(b.items)
-	shouldFlush = currentCount >= b.expectedItems
-
-	return currentCount, shouldFlush
-}
-
-func (b *endpointBuffer) drain() map[string]EndpointData {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	buffer := b.items
-	b.items = make(map[string]EndpointData)
-	b.expectedItems = 0
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-
-	return buffer
-}
-
-// triggerFullSync 전체 상태 동기화 요청(PJSIPShowEndpoints)을 전송합니다.
-func (s *SyncService) triggerFullSync(ctx context.Context) {
-	if s.ami == nil || ctx.Err() != nil {
-		return
-	}
-
-	// 이전 동기화(재접속으로 중단된 경우 등)에서 남은 부분 데이터가 새 동기화와 섞이지 않도록 초기화합니다.
-	s.endpoints.reset()
-	s.tracker.markSyncStarted(s.now())
-
-	zap.S().Info("[SyncService] 전체 동기화 요청(PJSIPShowEndpoints)을 전송합니다.")
-
-	reqCtx, cancel := context.WithTimeout(ctx, amiActionTimeout)
-	defer cancel()
-
-	resp, err := s.ami.ActionContext(reqCtx, ami.Message{
-		"Action": "PJSIPShowEndpoints",
-	})
-	if err == nil {
-		err = checkActionResponse(resp)
-	}
-
-	if err != nil {
-		zap.S().Errorf("[SyncService] PJSIPShowEndpoints 요청 실패: %v", err)
-	}
-}
-
 // handlerEndpointList 장치의 초기 상태 정보 이벤트를 처리합니다.
-func (s *SyncService) handlerEndpointList(ctx context.Context, msg ami.Message) {
+func (s *SyncService) handlerEndpointList(_ context.Context, msg ami.Message) {
 	device := msg["ObjectName"]
 	state := msg["DeviceState"]
 	contacts := msg["Contacts"]
+	actionID := msg["ActionID"]
 
 	if device == "" || state == "" {
 		zap.S().Warnf("[EndPointList] 이벤트에 사용 가능한 데이터가 없습니다. (ObjectName=%q, DeviceState=%q)", device, state)
+
+		// 저장은 하지 않지만 수신 수에는 포함해야 Complete 이벤트의 ListItems와 맞아 완전한 목록으로 판정됩니다.
+		// ObjectName이 있으면 키만 기록해 삭제 단말 정리에서 보호합니다.
+		s.endpoints.add(actionID, device, EndpointData{}, false)
+
 		return
 	}
 
@@ -149,72 +35,134 @@ func (s *SyncService) handlerEndpointList(ctx context.Context, msg ami.Message) 
 		reachableState = ReachableStateUnavailable
 	}
 
-	bufLen, expected, shouldFlush := s.endpoints.put(device, deviceState, reachableState, ipaddr, func() {
-		zap.S().Warn("[SyncService] EndpointList 타임아웃(5초). 수신된 데이터까지만 업데이트합니다. (삭제 단말 정리는 건너뜁니다)")
-		s.flushEndpointBuffer(ctx, false)
-	})
-
-	zap.S().Debugf("[EndPointList] 버퍼 저장: %s -> DeviceState=%s, Reachable=%s, IP=%s (버퍼: %d, 예상: %d)",
-		device, deviceState, reachableState, ipaddr, bufLen, expected)
-
-	if shouldFlush {
-		// expectedItems를 모두 수신했으므로 완전한 목록입니다.
-		s.flushEndpointBuffer(ctx, true)
-	}
-}
-
-// handlerEndpointListComplete 장치 초기 상태 조회 완료 이벤트를 처리합니다.
-func (s *SyncService) handlerEndpointListComplete(ctx context.Context, msg ami.Message) {
-	listItemsStr := msg["ListItems"]
-	zap.S().Debugf("[EndPointListComplete] 완료 이벤트 수신 (ListItems: %q)", listItemsStr)
-
-	listItems, err := strconv.Atoi(listItemsStr)
-	if err != nil {
-		zap.S().Warnf("[EndPointListComplete] ListItems 파싱 실패: %v. 즉시 업데이트합니다. (삭제 단말 정리는 건너뜁니다)", err)
-		s.flushEndpointBuffer(ctx, false)
+	info := s.endpoints.add(actionID, device, EndpointData{
+		DeviceState:    deviceState,
+		ReachableState: reachableState,
+		IPAddress:      ipaddr,
+	}, true)
+	if !info.Accepted {
+		zap.S().Debugf("[EndPointList] 현재 동기화 회차의 이벤트가 아니어서 폐기합니다. (ObjectName=%s, ActionID=%q)", device, actionID)
 		return
 	}
 
-	currentCount, shouldFlush := s.endpoints.setExpected(listItems)
-	if shouldFlush {
-		s.flushEndpointBuffer(ctx, true)
-	} else {
-		zap.S().Debugf("[EndPointListComplete] 추가 데이터 대기 중 (예상: %d, 현재: %d)", listItems, currentCount)
+	zap.S().Debugf("[EndPointList] 버퍼 저장: %s -> DeviceState=%s, Reachable=%s, IP=%s (수신: %d, 예상: %d)",
+		device, deviceState, reachableState, ipaddr, info.Received, info.Expected)
+}
+
+// handlerEndpointListComplete 장치 초기 상태 조회 완료 이벤트를 처리합니다.
+// 수신한 이벤트 수가 ListItems에 도달하면 회차가 완전한 목록으로 종료되어 onEndpointRoundDone이 호출됩니다.
+func (s *SyncService) handlerEndpointListComplete(_ context.Context, msg ami.Message) {
+	listItems := msg["ListItems"]
+	actionID := msg["ActionID"]
+
+	zap.S().Debugf("[EndPointListComplete] 완료 이벤트 수신 (ListItems: %q)", listItems)
+
+	received, expected, err := s.endpoints.complete(actionID, listItems)
+
+	switch {
+	case errors.Is(err, errNoRound):
+		zap.S().Debugf("[EndPointListComplete] 현재 동기화 회차의 이벤트가 아니어서 폐기합니다. (ActionID=%q)", actionID)
+	case err != nil:
+		zap.S().Warnf("[EndPointListComplete] ListItems 해석 실패: %v. 수신된 데이터만 즉시 업데이트합니다. (삭제 단말 정리는 건너뜁니다)", err)
+	default:
+		zap.S().Debugf("[EndPointListComplete] 수신 %d / 예상 %d", received, expected)
 	}
 }
 
-// flushEndpointBuffer EndpointList에서 조회된 단말 기준으로 Redis를 Pipeline으로 일괄 업데이트하고, 삭제된 단말을 제거한 뒤 ContactList 조회를 요청합니다.
-// complete가 true일 때만 삭제된 단말을 정리합니다. 타임아웃 등으로 일부만 수신한 버퍼를 기준으로 정리하면
+// onEndpointRoundDone 종료된 EndpointList 회차의 결과를 반영한 뒤, 기다리는 동기화 루프에 완료 여부를 알립니다.
+// 완전한 목록(complete)일 때만 삭제된 단말을 정리합니다. 타임아웃 등으로 일부만 수신한 목록을 기준으로 정리하면
 // 수신하지 못한 정상 단말의 키까지 삭제되기 때문입니다.
-func (s *SyncService) flushEndpointBuffer(ctx context.Context, complete bool) {
-	buffer := s.endpoints.drain()
-	if len(buffer) == 0 {
+func (s *SyncService) onEndpointRoundDone(res collectResult[EndpointData]) {
+	s.run(func() {
+		if !res.Complete {
+			zap.S().Warnf("[SyncService] EndpointList를 끝까지 수신하지 못했습니다. 수신된 %d개까지만 업데이트합니다. (삭제 단말 정리는 건너뜁니다)", len(res.Items))
+		}
+
+		defer logApplyElapsed("EndpointList", len(res.Items), time.Now())
+
+		s.flushEndpointItems(s.runCtx(), res)
+		notifyRoundDone(s.endpointsDone, res.Complete)
+	})
+}
+
+// flushEndpointItems 조회된 단말 기준으로 tracker와 Redis를 갱신하고, 완전한 목록이면 삭제된 단말을 정리합니다.
+func (s *SyncService) flushEndpointItems(ctx context.Context, res collectResult[EndpointData]) {
+	if len(res.Keys) == 0 && !res.Complete {
 		zap.S().Debug("[SyncService] 단말 버퍼가 비어 있어 업데이트를 건너뜁니다.")
 		return
 	}
 
-	// 1. 알려진 엔드포인트 목록 갱신 및 Asterisk에서 삭제된 단말 제거
-	s.tracker.updateKnownEndpoints(buffer, complete)
+	s.applyEndpointItems(ctx, res)
+}
 
-	if complete {
-		s.store.cleanupDeletedEndpoints(ctx, buffer)
-		s.tracker.pruneDeletedViews(buffer)
-	} else {
-		zap.S().Warn("[SyncService] 불완전한 단말 목록이므로 삭제된 단말 정리를 건너뜁니다.")
+// applyEndpointItems 단말 목록을 tracker와 Redis에 반영합니다. 반영 구간은 flushMu로 직렬화합니다.
+func (s *SyncService) applyEndpointItems(ctx context.Context, res collectResult[EndpointData]) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	// 1. 알려진 단말 목록 갱신. 완전한 목록이면 Asterisk에서 삭제된 단말도 제거합니다. (삭제는 여기서만 일어납니다)
+	// 이 회차 요청 이후 실시간 이벤트로 추가·갱신된 단말은 스냅샷에 없을 수 있으므로 삭제 대상에서 제외합니다.
+	// 완전한 회차(Complete)는 마지막 항목을 받는 AMI 이벤트 고루틴에서 반영되므로, 아래 보호 집합 계산과 갱신·삭제 사이에 이벤트 핸들러가 끼어들지 않습니다.
+	// 시간 초과로 끝나는 불완전 회차는 타이머 고루틴에서 실행될 수 있으나 삭제 정리를 하지 않고 알려진 단말에 합치기만 합니다.
+	keep := res.Keys
+	if res.Complete {
+		keep = withRegistered(res.Keys, s.tracker.eventsSince(res.StartedAt))
 	}
 
-	// 2. EndpointList에서 조회된 단말 기준으로 Redis 일괄 업데이트 (Pipeline 배치 처리)
-	zap.S().Infof("[SyncService] Redis에 단말 %d개를 업데이트합니다. (Pipeline)", len(buffer))
+	s.tracker.updateKnownEndpoints(keep, res.Complete)
+
+	if res.Complete {
+		// ListItems: 0 처럼 목록이 비어 있어도 완전한 목록이면 모든 단말이 삭제된 것이므로 정리합니다.
+		s.store.cleanupDeletedEndpoints(ctx, keep)
+		s.tracker.pruneDeletedViews(keep)
+	}
+
+	if len(res.Items) == 0 {
+		zap.S().Debug("[SyncService] 업데이트할 단말이 없어 Redis 갱신을 건너뜁니다.")
+		return
+	}
+
+	// 2. 조회된 단말 기준으로 Redis 일괄 업데이트 (Pipeline 배치 처리)
+	zap.S().Infof("[SyncService] Redis에 단말 %d개를 업데이트합니다. (Pipeline)", len(res.Items))
 
 	s.store.syncEndpointsBatch(
 		ctx,
-		buffer,
+		res.Items,
 		func(exten string, state DeviceState) (deviceStateSnapshot, bool) {
 			return s.tracker.applyFullSyncDeviceState(exten, state, s.now())
 		},
 		s.tracker.shouldSyncFullSyncReachability,
 	)
+}
 
-	// 3. 이후 ContactList로 UserAgent 값을 업데이트
-	s.requestContacts(ctx)
+// withRegistered 스냅샷 키 집합에 실시간 이벤트로 추가·갱신된 단말을 합친 새 집합을 반환합니다. 입력 집합은 변경하지 않습니다.
+func withRegistered(keys, registered map[string]struct{}) map[string]struct{} {
+	if len(registered) == 0 {
+		return keys
+	}
+
+	out := make(map[string]struct{}, len(keys)+len(registered))
+	for k := range keys {
+		out[k] = struct{}{}
+	}
+
+	for k := range registered {
+		out[k] = struct{}{}
+	}
+
+	return out
+}
+
+// logApplyElapsed 목록 결과를 반영하는 데 걸린 시간을 남깁니다.
+// 반영은 AMI 이벤트 고루틴에서 실행되므로 이 시간만큼 뒤따르는 실시간 이벤트 처리가 지연됩니다.
+// 지연이 길면(1초 이상) Warn으로 남겨 구조 변경 필요 여부를 판단할 수 있게 합니다.
+func logApplyElapsed(kind string, items int, startedAt time.Time) {
+	elapsed := time.Since(startedAt)
+
+	if elapsed >= time.Second {
+		zap.S().Warnf("[SyncService] %s 반영에 %s 걸렸습니다. (항목 %d개) 이 시간 동안 실시간 이벤트 처리가 지연되었습니다.", kind, elapsed.Round(time.Millisecond), items)
+		return
+	}
+
+	zap.S().Infof("[SyncService] %s 반영 완료: %s (항목 %d개)", kind, elapsed.Round(time.Millisecond), items)
 }

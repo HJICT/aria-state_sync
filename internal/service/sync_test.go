@@ -203,6 +203,16 @@ func newTestSyncServiceWithMiniRedis(t *testing.T) (*SyncService, *miniredis.Min
 	return svc, mr
 }
 
+// testEndpointRound 는 items를 한 회차의 수집 결과로 포장합니다.
+func testEndpointRound(items map[string]EndpointData, complete bool) collectResult[EndpointData] {
+	keys := make(map[string]struct{}, len(items))
+	for k := range items {
+		keys[k] = struct{}{}
+	}
+
+	return collectResult[EndpointData]{Items: items, Keys: keys, Complete: complete}
+}
+
 func subscribeTestChannel(t *testing.T, svc *SyncService, channel string) *goredis.PubSub {
 	t.Helper()
 
@@ -247,6 +257,7 @@ func receiveDeviceEvent(t *testing.T, sub *goredis.PubSub, timeout time.Duration
 func TestHandlerContactStateChange(t *testing.T) {
 	t.Run("통화 중 Unreachable 후 Reachable 수신 시 DeviceState가 Idle로 덮이지 않음", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 		devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
 		ctx := context.Background()
@@ -302,6 +313,7 @@ func TestHandlerContactStateChange(t *testing.T) {
 	for _, status := range []string{"Created", "NonQualified"} {
 		t.Run("신규 단말_"+status+"_수신 시 Reachable 갱신 및 ContactSync 트리거", func(t *testing.T) {
 			svc, mr := newTestSyncServiceWithMiniRedis(t)
+			svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 			devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 			reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
 			ctx := context.Background()
@@ -338,6 +350,7 @@ func TestHandlerContactStateChange(t *testing.T) {
 
 func TestCallWaiting_MultiChannel(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 	devKey := "asterisk:exten:1001:device_state"
@@ -424,6 +437,7 @@ func TestCallWaiting_MultiChannel(t *testing.T) {
 
 func TestMultiContactFork(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 	devKey := "asterisk:exten:1001:device_state"
@@ -475,6 +489,7 @@ func TestMultiContactFork(t *testing.T) {
 
 func TestHoldUnholdAndHoldWithRinging(t *testing.T) {
 	svc, _ := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 
@@ -542,6 +557,7 @@ func TestHoldUnholdAndHoldWithRinging(t *testing.T) {
 func TestEventOrderPermutations(t *testing.T) {
 	t.Run("DSC가 Newstate보다 먼저 도착해도 최종 상태 일치", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 		ctx := context.Background()
 		devKey := "asterisk:exten:1001:device_state"
 
@@ -572,6 +588,7 @@ func TestEventOrderPermutations(t *testing.T) {
 
 	t.Run("DSC NOT_INUSE가 Hangup보다 먼저 도착해도 최종 상태 일치", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 		devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 		ctx := context.Background()
 		devKey := "asterisk:exten:1001:device_state"
@@ -613,12 +630,9 @@ func TestEventOrderPermutations(t *testing.T) {
 
 func TestUnknownHangupAndFilteredChannels(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
-
-	svc.tracker.updateKnownEndpoints(map[string]EndpointData{
-		"1001": {DeviceState: DeviceStateIdle, ReachableState: ReachableStateAvailable},
-	}, true)
 
 	// 1001 통화 중
 	svc.handlerNewStateChange(ctx, ami.Message{
@@ -633,7 +647,7 @@ func TestUnknownHangupAndFilteredChannels(t *testing.T) {
 	})
 	_ = receiveDeviceEvent(t, devSub, 500*time.Millisecond)
 
-	// 모르는 uid Hangup, Local 채널, 미등록 트렁크, ZOMBIE 채널은 모두 무시
+	// 모르는 uid Hangup, Local 채널, ZOMBIE 채널은 무시
 	svc.handlerHangup(ctx, ami.Message{
 		"Channel":  "PJSIP/1001-00000099",
 		"Uniqueid": "unknown-uid",
@@ -641,10 +655,6 @@ func TestUnknownHangupAndFilteredChannels(t *testing.T) {
 	svc.handlerHangup(ctx, ami.Message{
 		"Channel":  "Local/1001@from-queue-00000001;1",
 		"Uniqueid": "local-uid",
-	})
-	svc.handlerDeviceStateChange(ctx, ami.Message{
-		"Device": "PJSIP/my-trunk",
-		"State":  "INUSE",
 	})
 	svc.handlerNewStateChange(ctx, ami.Message{
 		"Channel":          "PJSIP/1001-00000040<ZOMBIE>",
@@ -660,14 +670,11 @@ func TestUnknownHangupAndFilteredChannels(t *testing.T) {
 	if got := mr.HGet("asterisk:exten:1001:device_state", "state"); got != string(DeviceStateUse) {
 		t.Errorf("state = %q, want %q", got, DeviceStateUse)
 	}
-
-	if mr.Exists("asterisk:exten:my-trunk:device_state") {
-		t.Error("미등록 트렁크의 device_state 키가 생성되면 안 됩니다")
-	}
 }
 
 func TestNewConnectedLineAndRename(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 	devKey := "asterisk:exten:1001:device_state"
@@ -732,6 +739,7 @@ func TestNewConnectedLineAndRename(t *testing.T) {
 
 func TestNewChannelAndRenameTransfer(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "8888": {}}, true)
 	devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 	ctx := context.Background()
 
@@ -789,6 +797,7 @@ func TestNewChannelAndRenameTransfer(t *testing.T) {
 func TestRingUse_PrimaryHangupSwitchesToRingingAndHoldPriority(t *testing.T) {
 	t.Run("RingUse에서 기존 통화(uid-1)가 먼저 종료되면 남은 착신(uid-2) 상대로 전환", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "2002": {}, "3002": {}}, true)
 		devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 		ctx := context.Background()
 
@@ -840,6 +849,7 @@ func TestRingUse_PrimaryHangupSwitchesToRingingAndHoldPriority(t *testing.T) {
 
 	t.Run("Up(비보류) 채널이 Up(보류) 채널보다 대표 우선순위가 높음", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "2002": {}, "3002": {}}, true)
 		ctx := context.Background()
 
 		svc.handlerNewStateChange(ctx, ami.Message{
@@ -870,6 +880,7 @@ func TestRingUse_PrimaryHangupSwitchesToRingingAndHoldPriority(t *testing.T) {
 
 	t.Run("재기동 직후 미추적 Uniqueid의 Hold 이벤트가 Redis 통화 메타를 덮지 않음", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "2002": {}, "3002": {}}, true)
 		devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 		ctx := context.Background()
 
@@ -906,6 +917,7 @@ func TestRingUse_PrimaryHangupSwitchesToRingingAndHoldPriority(t *testing.T) {
 func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 	t.Run("통화 중 주기 동기화 시 상대방 정보 보존 및 무변경 시 이벤트 미발행", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "1003": {}}, true)
 		devSub := subscribeTestChannel(t, svc, "asterisk:device_state")
 		reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
 		ctx := context.Background()
@@ -932,15 +944,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		// 주기 동기화 버퍼에 동일한 In use 도착
 		svc.tracker.markSyncStarted(time.Now().Add(time.Second))
 
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf := map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateUse,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		devKey := "asterisk:exten:1001:device_state"
 		if got := mr.HGet(devKey, "connected_line_num"); got != "9999" {
@@ -962,6 +973,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 	t.Run("동기화 시작 이후 도착한 실시간 DSC는 오래된 EndpointList 값에 덮이지 않음", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "1003": {}}, true)
 		ctx := context.Background()
 
 		baseTime := time.Date(2026, 12, 3, 18, 0, 0, 0, time.Local)
@@ -986,15 +998,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 		// T0+2s: 오래된 EndpointList(Not in use) flush 실행
 		now = baseTime.Add(2 * time.Second)
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf := map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		if got := mr.HGet("asterisk:exten:1001:device_state", "state"); got != string(DeviceStateUse) {
 			t.Errorf("state = %q, want %q (실시간 DSC가 보존되어야 합니다)", got, DeviceStateUse)
@@ -1003,6 +1014,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 	t.Run("재기동 직후 로컬 채널 메타가 비어 있어도 Redis의 활성 통화 메타를 보존하고 Idle 전이 시 초기화", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "1003": {}}, true)
 		ctx := context.Background()
 
 		devKey := "asterisk:exten:1001:device_state"
@@ -1013,15 +1025,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 			"connected_line_name", "Broadcasting-Zone1")
 
 		// Use -> Hold 전이 시 메타 보존
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf := map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateHold,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		if got := mr.HGet(devKey, "state"); got != string(DeviceStateHold) {
 			t.Errorf("state = %q, want %q", got, DeviceStateHold)
@@ -1036,15 +1047,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 		}
 
 		// Hold -> Idle 전이 시 메타 초기화
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf = map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		if got := mr.HGet(devKey, "state"); got != string(DeviceStateIdle) {
 			t.Errorf("state = %q, want %q", got, DeviceStateIdle)
@@ -1061,6 +1071,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 	t.Run("동기화 시작 이후 도착한 실시간 ContactStatus는 오래된 EndpointList Reachability에 덮이지 않음", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "1003": {}}, true)
 		ctx := context.Background()
 
 		baseTime := time.Date(2026, 12, 3, 18, 0, 0, 0, time.Local)
@@ -1079,15 +1090,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 		// T0+2s: 오래된 EndpointList(Reachable) flush 실행
 		now = baseTime.Add(2 * time.Second)
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf := map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		if got := mr.HGet("asterisk:exten:1001:reachability", "state"); got != string(ReachableStateUnavailable) {
 			t.Errorf("reachability state = %q, want %q", got, ReachableStateUnavailable)
@@ -1096,6 +1106,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 	t.Run("삭제된 단말은 Redis 키와 메모리 뷰/인덱스에서 모두 정리됨", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
+		svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}, "1002": {}, "1003": {}}, true)
 		ctx := context.Background()
 
 		// 1001(유지), 1002(삭제 예정, Redis+메모리), 1003(삭제 예정, 메모리에만 존재)
@@ -1115,15 +1126,14 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 			"ConnectedLineNum": "2002",
 		})
 
-		svc.endpoints.mu.Lock()
-		svc.endpoints.items["1001"] = EndpointData{
+		buf := map[string]EndpointData{}
+		buf["1001"] = EndpointData{
 			DeviceState:    DeviceStateIdle,
 			ReachableState: ReachableStateAvailable,
 			IPAddress:      "192.168.1.10",
 		}
-		svc.endpoints.mu.Unlock()
 
-		svc.flushEndpointBuffer(ctx, true)
+		svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 
 		if mr.Exists("asterisk:exten:1002:device_state") || mr.Exists("asterisk:exten:1002:reachability") {
 			t.Error("삭제된 단말 1002의 Redis 키가 남아 있습니다")
@@ -1145,6 +1155,7 @@ func TestFullSync_PreservesCallMetaAndSkipsStaleDSC(t *testing.T) {
 
 func TestStaleChannelGC(t *testing.T) {
 	svc, _ := newTestSyncServiceWithMiniRedis(t)
+	svc.tracker.updateKnownEndpoints(map[string]struct{}{"1001": {}}, true)
 	ctx := context.Background()
 
 	baseTime := time.Date(2026, 12, 3, 18, 0, 0, 0, time.Local)
@@ -1221,14 +1232,13 @@ func TestConcurrentFlushAndEventHandlers(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 30; i++ {
-			svc.endpoints.mu.Lock()
-			svc.endpoints.items["1001"] = EndpointData{
+			buf := map[string]EndpointData{}
+			buf["1001"] = EndpointData{
 				DeviceState:    DeviceStateIdle,
 				ReachableState: ReachableStateAvailable,
 				IPAddress:      "192.168.1.10",
 			}
-			svc.endpoints.mu.Unlock()
-			svc.flushEndpointBuffer(ctx, true)
+			svc.flushEndpointItems(ctx, testEndpointRound(buf, true))
 		}
 	}()
 
@@ -1530,6 +1540,7 @@ func TestFlushContactBuffer_PublishesOnlyChangedAndCountsEmptyUA(t *testing.T) {
 	svc, mr := newTestSyncServiceWithMiniRedis(t)
 	reachSub := subscribeTestChannel(t, svc, "asterisk:reachable_state")
 	ctx := context.Background()
+	beginTestContactRound(t, svc, "C1")
 
 	mr.HSet("asterisk:exten:1001:reachability",
 		"state", string(ReachableStateAvailable),
@@ -1541,22 +1552,26 @@ func TestFlushContactBuffer_PublishesOnlyChangedAndCountsEmptyUA(t *testing.T) {
 		"user_agent", "OldUA/1.0")
 
 	svc.handlerContactList(ctx, ami.Message{
+		"ActionID":  "C1",
 		"Endpoint":  "1001",
 		"UserAgent": "SameUA/1.0",
 		"ViaAddr":   "192.168.1.10",
 	})
 	svc.handlerContactList(ctx, ami.Message{
+		"ActionID":  "C1",
 		"Endpoint":  "1002",
 		"UserAgent": "NewUA/2.0",
 		"ViaAddr":   "192.168.1.21",
 	})
 	// UA가 비어 있는 Contact도 수신 카운트에 포함되어 ContactListComplete 시 즉시 flush되어야 합니다.
 	svc.handlerContactList(ctx, ami.Message{
+		"ActionID":  "C1",
 		"Endpoint":  "1003",
 		"UserAgent": "",
 		"ViaAddr":   "192.168.1.30",
 	})
 	svc.handlerContactListComplete(ctx, ami.Message{
+		"ActionID":  "C1",
 		"ListItems": "3",
 	})
 
@@ -1591,6 +1606,7 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 	t.Run("Unreachable Contact는 정상 Contact를 덮어쓰지 않고 Uri IP를 우선 사용", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
 		ctx := context.Background()
+		beginTestContactRound(t, svc, "C1")
 
 		mr.HSet("asterisk:exten:1001:reachability",
 			"state", string(ReachableStateAvailable),
@@ -1599,6 +1615,7 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 
 		// 1. 가용 Contact 수신 (Uri IP와 ViaAddr IP가 다른 NAT 환경)
 		svc.handlerContactList(ctx, ami.Message{
+			"ActionID":  "C1",
 			"Endpoint":  "1001",
 			"UserAgent": "ActivePhone/2.0",
 			"Uri":       "sip:1001@192.168.10.20:5060",
@@ -1607,12 +1624,14 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 		})
 		// 2. 뒤이어 도착한 Unreachable 구 Contact는 무시되어야 함
 		svc.handlerContactList(ctx, ami.Message{
+			"ActionID":  "C1",
 			"Endpoint":  "1001",
 			"UserAgent": "StalePhone/1.0",
 			"Uri":       "sip:1001@192.168.10.99:5060",
 			"Status":    "Unreachable",
 		})
 		svc.handlerContactListComplete(ctx, ami.Message{
+			"ActionID":  "C1",
 			"ListItems": "2",
 		})
 
@@ -1628,6 +1647,7 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 	t.Run("ContactListComplete가 마지막 ContactList보다 먼저 도착해도 정상 flush", func(t *testing.T) {
 		svc, mr := newTestSyncServiceWithMiniRedis(t)
 		ctx := context.Background()
+		beginTestContactRound(t, svc, "C1")
 
 		mr.HSet("asterisk:exten:1002:reachability",
 			"state", string(ReachableStateAvailable),
@@ -1635,9 +1655,11 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 			"user_agent", "OldUA/1.0")
 
 		svc.handlerContactListComplete(ctx, ami.Message{
+			"ActionID":  "C1",
 			"ListItems": "1",
 		})
 		svc.handlerContactList(ctx, ami.Message{
+			"ActionID":  "C1",
 			"Endpoint":  "1002",
 			"UserAgent": "LateUA/2.0",
 			"Uri":       "sip:1002@192.168.1.10:5060",
@@ -1649,24 +1671,18 @@ func TestHandlerContactList_StatusFilterAndIPPriorityAndOrder(t *testing.T) {
 		}
 	})
 
-	t.Run("ListItems가 0이면 즉시 완료 처리되고 contacts.requested 해제", func(t *testing.T) {
+	t.Run("ListItems가 0이면 즉시 완료 처리되어 회차가 종료됨", func(t *testing.T) {
 		svc, _ := newTestSyncServiceWithMiniRedis(t)
 		ctx := context.Background()
-
-		svc.contacts.reqMu.Lock()
-		svc.contacts.requested = true
-		svc.contacts.reqMu.Unlock()
+		beginTestContactRound(t, svc, "C1")
 
 		svc.handlerContactListComplete(ctx, ami.Message{
+			"ActionID":  "C1",
 			"ListItems": "0",
 		})
 
-		svc.contacts.reqMu.Lock()
-		requested := svc.contacts.requested
-		svc.contacts.reqMu.Unlock()
-
-		if requested {
-			t.Error("ListItems=0 처리 후 contacts.requested는 false로 해제되어야 합니다")
+		if svc.contactsRequested() {
+			t.Error("ListItems=0 처리 후 Contact 회차가 종료되어야 합니다")
 		}
 	})
 }
@@ -1688,7 +1704,7 @@ func TestFlushPendingContactSync_CoalesceAndCancel(t *testing.T) {
 	}
 
 	cancel()
-	svc.flushPendingContactSync(ctx)
+	svc.contacts.drainPending() // 동기화 루프가 대기 내선을 꺼낼 때와 같이 비웁니다.
 
 	svc.contacts.reqMu.Lock()
 	afterPending := len(svc.contacts.pendingEndpoints)
@@ -1696,53 +1712,113 @@ func TestFlushPendingContactSync_CoalesceAndCancel(t *testing.T) {
 	svc.contacts.reqMu.Unlock()
 
 	if afterPending != 0 || afterTimer != nil {
-		t.Errorf("flushPendingContactSync 후 대기 큐와 타이머가 초기화되어야 합니다 (pending=%d, timer=%v)", afterPending, afterTimer)
+		t.Errorf("drainPending 후 대기 큐와 타이머가 초기화되어야 합니다 (pending=%d, timer=%v)", afterPending, afterTimer)
 	}
 }
 
-func TestContactSyncer_StaleGenerationDoesNotResetNewRequest(t *testing.T) {
-	svc, _ := newTestSyncServiceWithMiniRedis(t)
+func TestContactSyncer_LateEventsOfFinishedRoundAreDiscarded(t *testing.T) {
+	// #28: 끝난 회차의 늦은 이벤트가 새 회차를 조기 종료하거나 오래된 UserAgent를 기록하면 안 됩니다.
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
 	ctx := context.Background()
 
-	// 세대 1 시작 및 완료
-	gen1, ok := svc.contacts.tryBeginRequest()
-	if !ok || gen1 == 0 {
-		t.Fatalf("1차 요청 시작 실패: gen=%d, ok=%v", gen1, ok)
+	mr.HSet("asterisk:exten:1001:reachability",
+		"state", string(ReachableStateAvailable),
+		"ip_address", "192.168.1.10",
+		"user_agent", "CurrentUA/1.0")
+
+	// 1회차를 빈 목록으로 정상 종료합니다.
+	beginTestContactRound(t, svc, "C1")
+	svc.handlerContactListComplete(ctx, ami.Message{"ActionID": "C1", "ListItems": "0"})
+
+	if svc.contactsRequested() {
+		t.Fatal("1회차 종료 후 requested가 해제되어야 합니다")
 	}
 
-	svc.contacts.resetBufferWithTimeout(gen1, func() {})
-	svc.flushContactBuffer(ctx, gen1)
+	// 2회차 진행 중
+	beginTestContactRound(t, svc, "C2")
 
-	// 세대 2 시작
-	gen2, ok := svc.contacts.tryBeginRequest()
-	if !ok || gen2 <= gen1 {
-		t.Fatalf("2차 요청 시작 실패: gen1=%d, gen2=%d, ok=%v", gen1, gen2, ok)
+	// 1회차의 늦은 이벤트
+	svc.handlerContactList(ctx, ami.Message{
+		"ActionID":  "C1",
+		"Endpoint":  "1001",
+		"UserAgent": "StaleUA/0.1",
+		"ViaAddr":   "192.168.1.10",
+	})
+	svc.handlerContactListComplete(ctx, ami.Message{"ActionID": "C1", "ListItems": "1"})
+
+	if !svc.contactsRequested() {
+		t.Fatal("끝난 회차의 늦은 Complete가 진행 중인 2회차를 종료했습니다")
 	}
 
-	svc.contacts.resetBufferWithTimeout(gen2, func() {})
+	// 2회차 정상 종료
+	svc.handlerContactListComplete(ctx, ami.Message{"ActionID": "C2", "ListItems": "0"})
 
-	// 지연된 세대 1의 타임아웃 플러시 및 finishRequest가 세대 2를 방해하지 않아야 함
-	svc.flushContactBuffer(ctx, gen1)
-	if resync := svc.contacts.finishRequest(gen1); resync {
-		t.Error("오래된 세대의 finishRequest는 false를 반환해야 합니다")
+	if svc.contactsRequested() {
+		t.Error("2회차 종료 후 requested가 해제되어야 합니다")
 	}
 
-	svc.contacts.reqMu.Lock()
-	stillRequested := svc.contacts.requested
-	svc.contacts.reqMu.Unlock()
+	if got := mr.HGet("asterisk:exten:1001:reachability", "user_agent"); got != "CurrentUA/1.0" {
+		t.Errorf("user_agent = %q, want %q (늦은 이벤트의 값으로 덮어쓰면 안 됩니다)", got, "CurrentUA/1.0")
+	}
+}
 
-	if !stillRequested {
-		t.Error("오래된 세대의 정리 호출이 진행 중인 2차 요청의 requested 플래그를 해제했습니다")
+func TestContactSyncer_EventsWithoutRoundAreDiscarded(t *testing.T) {
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	ctx := context.Background()
+
+	mr.HSet("asterisk:exten:1001:reachability",
+		"state", string(ReachableStateAvailable),
+		"ip_address", "192.168.1.10",
+		"user_agent", "CurrentUA/1.0")
+
+	svc.handlerContactList(ctx, ami.Message{
+		"ActionID":  "X",
+		"Endpoint":  "1001",
+		"UserAgent": "StaleUA/0.1",
+	})
+	svc.handlerContactListComplete(ctx, ami.Message{"ActionID": "X", "ListItems": "1"})
+
+	if got := mr.HGet("asterisk:exten:1001:reachability", "user_agent"); got != "CurrentUA/1.0" {
+		t.Errorf("user_agent = %q, want %q", got, "CurrentUA/1.0")
+	}
+}
+
+func TestContactSyncer_MultipleContactsPerEndpointCountEvents(t *testing.T) {
+	// #5: 같은 endpoint의 Contact가 여러 개여도 수신 이벤트 수 기준으로 즉시 완료되고, 마지막 수신 항목이 저장됩니다.
+	svc, mr := newTestSyncServiceWithMiniRedis(t)
+	ctx := context.Background()
+	beginTestContactRound(t, svc, "C1")
+
+	mr.HSet("asterisk:exten:1001:reachability",
+		"state", string(ReachableStateAvailable),
+		"ip_address", "192.168.1.10",
+		"user_agent", "OldUA/1.0")
+
+	svc.handlerContactList(ctx, ami.Message{"ActionID": "C1", "Endpoint": "1001", "UserAgent": "First/1.0", "ViaAddr": "192.168.1.10"})
+	svc.handlerContactList(ctx, ami.Message{"ActionID": "C1", "Endpoint": "1001", "UserAgent": "Second/2.0", "ViaAddr": "192.168.1.11"})
+	svc.handlerContactListComplete(ctx, ami.Message{"ActionID": "C1", "ListItems": "2"})
+
+	if svc.contactsRequested() {
+		t.Error("ListItems(2)만큼 이벤트를 수신했으므로 타임아웃을 기다리지 않고 완료되어야 합니다")
 	}
 
-	// 세대 2 정상 종료
-	svc.flushContactBuffer(ctx, gen2)
-
-	svc.contacts.reqMu.Lock()
-	afterGen2 := svc.contacts.requested
-	svc.contacts.reqMu.Unlock()
-
-	if afterGen2 {
-		t.Error("2차 요청 플러시 후 requested가 해제되어야 합니다")
+	if got := mr.HGet("asterisk:exten:1001:reachability", "user_agent"); got != "Second/2.0" {
+		t.Errorf("user_agent = %q, want %q", got, "Second/2.0")
 	}
+}
+
+// beginTestContactRound AMI 없이 Contact 조회 회차를 시작합니다. (동기화 루프의 AMI 전송을 대신)
+func beginTestContactRound(t *testing.T, svc *SyncService, actionID string) {
+	t.Helper()
+
+	if err := svc.contacts.list.begin(func(onActionID func(string)) error {
+		onActionID(actionID)
+		return nil
+	}); err != nil {
+		t.Fatalf("Contact 회차 시작 실패: %v", err)
+	}
+}
+
+func (s *SyncService) contactsRequested() bool {
+	return s.contacts.list.inProgress()
 }
