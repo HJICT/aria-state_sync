@@ -5,9 +5,9 @@ MAIN_FILE=./cmd/main.go
 
 # Version configuration (injected via -ldflags)
 VERSION_PKG=statesync/internal/version
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.0.0")
+VERSION ?= $(shell git describe --tags --dirty 2>/dev/null || echo "1.0.0")
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-BUILD_DATE ?= $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
+BUILD_DATE ?= $(shell date '+%Y-%m-%d %H:%M:%S')
 
 LDFLAGS = -X '$(VERSION_PKG).Version=$(VERSION)' -X '$(VERSION_PKG).GitCommit=$(GIT_COMMIT)' -X '$(VERSION_PKG).BuildDate=$(BUILD_DATE)'
 
