@@ -162,14 +162,14 @@
 
 | 상태값 | 설명 | 매핑된 AMI 이벤트 상태 |
 | :--- | :--- | :--- |
-| `Idle` | 통화 중이 아니며 대기 상태 (통화 가능) | Not in use, Hangup 이벤트 수신 시 |
-| `Use` | 통화 연결되어 사용 중 | In use, Up (Channel State 6) |
-| `Busy` | 통화 중 (통화 불가능) | Busy (Channel State 7) |
-| `Ringing` | 벨이 울리는 중 (발신/수신 호출 진행 중) | Ringing, Ring/Ringing (Channel State 4, 5) |
-| `RingUse` | 통화 중이면서 새로운 호의 벨이 울림 | Ring+Inuse |
-| `Hold` | 통화 보류 중 | On Hold |
-| `Unavailable` | 기기 사용 불가 (오프라인 상태) | Contact Status가 Unreachable인 경우 자동 전이 |
-| `Unknown` | 상태를 알 수 없음 | Unknown, Invalid |
+| `Idle` | 통화 중이 아니며 대기 상태 (통화 가능) | Not in use, `DeviceStateChange: NOT_INUSE` |
+| `Use` | 통화 중 또는 발신 호출 진행 중 | In use, `DeviceStateChange: INUSE` |
+| `Busy` | 통화 중 (통화 불가능) | Busy, `DeviceStateChange: BUSY` |
+| `Ringing` | 수신 착신 벨이 울리는 중 | Ringing, `DeviceStateChange: RINGING` |
+| `RingUse` | 통화 중이면서 새로운 호의 벨이 울림 (`connected_line_*`는 기존 통화 상대 유지) | Ring+Inuse, `DeviceStateChange: RINGINUSE` |
+| `Hold` | 통화 보류 중 | On Hold, `DeviceStateChange: ONHOLD` |
+| `Unavailable` | 기기 사용 불가 (오프라인 상태) | Unavailable, `DeviceStateChange: UNAVAILABLE` |
+| `Unknown` | 상태를 알 수 없음 | Unknown, Invalid, `DeviceStateChange: UNKNOWN/INVALID` |
 
 ### 3.2 Reachable State (네트워크 상태)
 
@@ -177,7 +177,7 @@
 
 | 상태값 | 설명 | 매핑된 AMI Contact Status |
 | :--- | :--- | :--- |
-| `Reachable` | 네트워크 연결 양호 (가동 상태) | Reachable, Updated |
+| `Reachable` | 네트워크 연결 양호 (가동 상태) | Reachable, Updated, Created, NonQualified |
 | `Unreachable` | 네트워크 연결 단절 (장비 전원 오프 등) | Unreachable, Removed |
 | `Unknown` | 네트워크 연결 상태 확인 불가 | Unknown, Unqualified |
 

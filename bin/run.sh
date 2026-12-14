@@ -14,7 +14,7 @@ else
     PROJECT_ROOT="$SCRIPT_DIR"
 fi
 
-APP_NAME="state-sync"
+APP_NAME="state_sync"
 if [ -f "$PROJECT_ROOT/bin/$APP_NAME" ]; then
     BIN_FILE="$PROJECT_ROOT/bin/$APP_NAME"
 elif [ -f "$PROJECT_ROOT/$APP_NAME" ]; then
@@ -114,6 +114,19 @@ fi
 if [ -z "$APP_ENV" ]; then
     APP_ENV="$DEFAULT_ENV"
 fi
+
+# 사용자가 준 상대 경로는 호출 위치 기준이므로 cd 전에 절대 경로로 변환
+if [ -n "$CONFIG_PATH" ]; then
+    case "$CONFIG_PATH" in
+        /*) ;;
+        *) CONFIG_PATH="$(pwd)/$CONFIG_PATH" ;;
+    esac
+elif [ -d "$PROJECT_ROOT/configs" ]; then
+    CONFIG_PATH="$PROJECT_ROOT/configs"
+fi
+
+# 바이너리/PID 기본값(./run 등)이 cwd 기준이므로 항상 프로젝트 루트에서 실행
+cd "$PROJECT_ROOT"
 
 resolve_pid_file() {
     local cfg_dir="$CONFIG_PATH"
